@@ -21,6 +21,22 @@ You can keep adding more links. Videos download **one at a time, in order**, and
   If a .mkv doesn't play, open it with the free **VLC** player.
 - Sizes are estimates (marked with ~). The real file can differ a little.
 
+## GIFs
+Next to **Quality** there is a **Save as** switch: **Video** or **GIF**.
+
+**Save a GIF that already exists** (Giphy, Tenor, or a direct link ending in `.gif`):
+- Paste the link. The app switches to **GIF** by itself and offers **Original GIF**, which saves the file exactly as the site has it.
+- Choose **Video** instead to get the small looping MP4, which is usually much smaller and sharper than the GIF.
+
+**Turn any video into a GIF** (YouTube, X, Reddit, ...):
+1. Paste the link and choose **GIF**.
+2. Pick a size: **Small** (320 px), **Medium** (480 px) or **Large** (640 px). Bigger means a bigger file.
+3. For a long video, type where the clip starts and ends in **From** and **To**, like `1:05` and `1:10`. A GIF can be up to **30 seconds**.
+   Short clips (for example GIFs from X) need no times.
+4. Press **Add to queue**. A rough size guess is shown first. GIFs vary a lot, so treat it as a guess.
+
+Good to know: GIFs have no sound, are limited to 256 colours, and get big quickly. They never come out larger than the original picture.
+
 ## Videos from X (Twitter)
 - Paste the link of the post itself (`x.com/name/status/...`). If the video is in a quoted post or a reply, use that post's link.
 - Files are named like `Name - post text [id].mp4`, so two posts never overwrite each other.

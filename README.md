@@ -73,6 +73,13 @@ What it needs from you:
 - For X/Twitter the app prefers the plain single-file `http-...` videos (no merging needed) and still uses a 1080p HLS stream when X offers one.
   File names are `title [id]` with the title cut to 90 characters.
 - Login-only content: Browser login supports Firefox/Edge/Chrome/Brave, or a `cookies.txt` file (works when Chrome's login can't be read).
+- **GIFs** (`core.py`, section "GIFs"): *Save as: GIF* either saves an existing GIF or makes one from a video.
+  - Giphy, Tenor and direct `.gif` links are not supported by yt-dlp, so the app reads them itself (`resolve_gif_link`):
+    Giphy file addresses follow a fixed pattern (`media.giphy.com/media/<id>/giphy.gif|mp4`); other pages are read through
+    their `og:image` / `og:video` / `twitter:player:stream` tags (Tenor works this way). Pages yt-dlp rejects as unsupported get the same treatment.
+  - Making a GIF: yt-dlp fetches a small picture-only video, then ffmpeg cuts it (`-ss`, `-t`) and converts it with a per-clip palette
+    (`palettegen` + `paletteuse`, never upscaled). Limits: 30 seconds, 320/480/640 px at 10/15/20 fps. These need only the bundled LGPL ffmpeg.
+  - The size shown is a rough guess (`estimate_gif_bytes`); the real size depends on the picture.
 - Files are `.mp4` when the streams allow it, otherwise `.mkv` (for example 4K VP9/Opus). VLC plays both.
 - YouTube needs a JavaScript runtime for full quality. The installer bundles **Deno** in `bin\deno.exe` and yt-dlp is told where it is.
 - Downloads run one at a time. MP3 downloads work in a private temp folder, so they can never delete a video you already saved.

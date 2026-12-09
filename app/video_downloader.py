@@ -19,7 +19,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
-from PIL import Image, ImageOps
+from PIL import Image, ImageFile, ImageOps
+
+ImageFile.LOAD_TRUNCATED_IMAGES = True      # a GIF preview only needs its first frame
 
 import core
 
@@ -115,6 +117,7 @@ class Item:
         self.text = self.wait_text
         self.job = None
         self.files = []
+        self.history_label = ""       # what the History tab shows instead of the quality (used for GIFs)
         self.raw = ""                 # yt-dlp's own error text
         self.kind = ""
         self.log = []                 # last lines of yt-dlp output
@@ -174,6 +177,19 @@ class App(ctk.CTk):
             saved_browser = core.BROWSERS[0]
         self.browser_var = ctk.StringVar(value=saved_browser)
         self.playlist_var = ctk.BooleanVar(value=False)
+
+        # ---- GIF options
+        self.mode_var = ctk.StringVar(value="Video")          # "Video" or "GIF"
+        self.gif_preset_var = ctk.StringVar()
+        self.gif_from_var = ctk.StringVar()
+        self.gif_to_var = ctk.StringVar()
+        self.gif_menu = None
+        self.gif_preset_options = {}                          # dropdown text -> "original" / "Small" / "Medium" / "Large"
+        self.preview_seconds = None                           # length of the previewed video, if known
+        self.preview_dims = (None, None)
+        self.preview_gif_original = False                     # the site has a real .gif for this link
+        self.preview_gif_bytes = None
+        self._refresh_gif_presets(settings.get("gif_preset", "Medium"))
         self.theme_var = ctk.StringVar(value=theme)
         self.status_var = ctk.StringVar(value="Checking for updates...")
         self.engine_var = ctk.StringVar(value=f"App {core.APP_VERSION}")
@@ -281,11 +297,47 @@ class App(ctk.CTk):
         self.preview_meta = ctk.CTkLabel(left, text="", anchor="w", text_color=("gray35", "gray65"))
         self.preview_meta.grid(row=4, column=0, sticky="ew", padx=14)
 
-        ctk.CTkLabel(left, text="Quality  (file size appears after the preview loads)", anchor="w",
-                     text_color=("gray35", "gray65")).grid(row=5, column=0, sticky="w", padx=14, pady=(8, 0))
-        self.quality_menu = ctk.CTkOptionMenu(left, variable=self.quality_var,
+        # ---- Video / GIF switch
+        mode_row = ctk.CTkFrame(left, fg_color="transparent")
+        mode_row.grid(row=5, column=0, sticky="ew", padx=14, pady=(8, 0))
+        mode_row.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(mode_row, text="Save as", anchor="w", text_color=("gray35", "gray65")).grid(row=0, column=0, sticky="w")
+        ctk.CTkSegmentedButton(mode_row, values=["Video", "GIF"], variable=self.mode_var, width=170,
+                               command=self._on_mode_change).grid(row=0, column=1, sticky="e")
+
+        # ---- video options (quality + file size)
+        self.video_opts = ctk.CTkFrame(left, fg_color="transparent")
+        self.video_opts.grid(row=6, column=0, sticky="ew", padx=14)
+        self.video_opts.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(self.video_opts, text="Quality  (file size appears after the preview loads)", anchor="w",
+                     text_color=("gray35", "gray65")).grid(row=0, column=0, sticky="w", pady=(6, 0))
+        self.quality_menu = ctk.CTkOptionMenu(self.video_opts, variable=self.quality_var,
                                               values=list(self.quality_options), dynamic_resizing=False)
-        self.quality_menu.grid(row=6, column=0, sticky="ew", padx=14)
+        self.quality_menu.grid(row=1, column=0, sticky="ew")
+
+        # ---- GIF options (size, and which part of the video)
+        self.gif_opts = ctk.CTkFrame(left, fg_color="transparent")
+        self.gif_opts.grid(row=6, column=0, sticky="ew", padx=14)
+        self.gif_opts.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(self.gif_opts, text="GIF size", anchor="w", text_color=("gray35", "gray65")).grid(
+            row=0, column=0, sticky="w", pady=(6, 0))
+        self.gif_menu = ctk.CTkOptionMenu(self.gif_opts, variable=self.gif_preset_var,
+                                          values=list(self.gif_preset_options), dynamic_resizing=False,
+                                          command=lambda v: self._update_gif_hint())
+        self.gif_menu.grid(row=1, column=0, sticky="ew")
+        trow = ctk.CTkFrame(self.gif_opts, fg_color="transparent")
+        trow.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        ctk.CTkLabel(trow, text="From", text_color=("gray35", "gray65")).grid(row=0, column=0, padx=(0, 6))
+        ctk.CTkEntry(trow, textvariable=self.gif_from_var, width=70).grid(row=0, column=1)
+        ctk.CTkLabel(trow, text="To", text_color=("gray35", "gray65")).grid(row=0, column=2, padx=(14, 6))
+        ctk.CTkEntry(trow, textvariable=self.gif_to_var, width=70).grid(row=0, column=3)
+        ctk.CTkLabel(trow, text="(m:ss)", text_color=("gray35", "gray65")).grid(row=0, column=4, padx=(10, 0))
+        self.gif_hint = ctk.CTkLabel(self.gif_opts, text="", anchor="w", justify="left", wraplength=300,
+                                     text_color=("gray35", "gray65"))
+        self.gif_hint.grid(row=3, column=0, sticky="w", pady=(6, 0))
+        self.gif_opts.grid_remove()
+        self.gif_from_var.trace_add("write", lambda *_: self._update_gif_hint())
+        self.gif_to_var.trace_add("write", lambda *_: self._update_gif_hint())
 
         self.name_entry = ctk.CTkEntry(left, placeholder_text="File name (optional)")
         self.name_entry.grid(row=7, column=0, sticky="ew", padx=14, pady=(10, 0))
@@ -469,6 +521,80 @@ class App(ctk.CTk):
         except Exception:
             pass
 
+    # ================================================================ GIF options
+
+    def _gif_choice(self):
+        """'original', 'Small', 'Medium' or 'Large'."""
+        return self.gif_preset_options.get(self.gif_preset_var.get(), "Medium")
+
+    def _refresh_gif_presets(self, select=None):
+        """Rebuild the GIF size list. 'Original GIF' appears only when the site has a real .gif for this link."""
+        previous = self.gif_preset_options.get(self.gif_preset_var.get())
+        mapping = {}
+        if self.preview_gif_original:
+            size = f"  ·  {core.format_size(self.preview_gif_bytes).lstrip('~')}" if self.preview_gif_bytes else ""
+            mapping[core.GIF_ORIGINAL_LABEL + size] = "original"
+        for name in core.GIF_PRESETS:
+            mapping[core.gif_preset_label(name)] = name
+        self.gif_preset_options = mapping
+        want = select or previous
+        pick = next((t for t, v in mapping.items() if v == want), None) or \
+            next(t for t, v in mapping.items() if v == "Medium")
+        self.gif_preset_var.set(pick)
+        if self.gif_menu is not None:
+            self.gif_menu.configure(values=list(mapping))
+
+    def _on_mode_change(self, mode):
+        if mode == "GIF":
+            self.video_opts.grid_remove()
+            self.gif_opts.grid()
+        else:
+            self.gif_opts.grid_remove()
+            self.video_opts.grid()
+        self._update_gif_hint()
+
+    def _read_gif_times(self):
+        """(start, end, problem). start/end are seconds or None."""
+        try:
+            return core.parse_time(self.gif_from_var.get()), core.parse_time(self.gif_to_var.get()), ""
+        except ValueError:
+            return None, None, "Times look like 0:05, 1:30 or just seconds (12)."
+
+    def _update_gif_hint(self):
+        """The line under the GIF options: how long the clip is and a rough size, or what is wrong."""
+        if not hasattr(self, "gif_hint"):
+            return
+        normal, bad = ("gray35", "gray65"), RED
+        start, end, problem = self._read_gif_times()
+        choice = self._gif_choice()
+        if problem:
+            self.gif_hint.configure(text=problem, text_color=bad)
+            return
+        if choice == "original":
+            if start is not None or end is not None:
+                self.gif_hint.configure(text="The original GIF can't be cut. Pick Small, Medium or Large to use From and To.",
+                                        text_color=bad)
+            else:
+                self.gif_hint.configure(text="Saved exactly as the site has it, with no quality loss.", text_color=normal)
+            return
+        width, fps = core.GIF_PRESETS[choice]
+        if self.preview_seconds is None and start is None and end is None:
+            self.gif_hint.configure(
+                text=f"Short GIFs need no times. For a longer video, enter From and To "
+                     f"(up to {core.GIF_MAX_SECONDS} seconds).", text_color=normal)
+            return
+        length, problem = core.gif_length(start, end, self.preview_seconds)
+        if problem:
+            self.gif_hint.configure(text=problem, text_color=bad)
+            return
+        w, h = self.preview_dims
+        aspect = (h / w) if (w and h) else 0.5625
+        eff_width = min(width, w) if w else width
+        guess = core.estimate_gif_bytes(eff_width, fps, length, aspect)
+        self.gif_hint.configure(
+            text=f"{core.format_time(length)} clip  ·  roughly {core.format_size(guess).lstrip('~')} "
+                 f"(a guess, GIFs vary a lot).", text_color=normal)
+
     # ================================================================ browser login / cookies file
 
     def _browser_value(self):
@@ -540,6 +666,13 @@ class App(ctk.CTk):
         self.preview_title.configure(text="")
         self.preview_meta.configure(text="")
         self._default_quality_options()
+        self._forget_preview_gif_info()
+
+    def _forget_preview_gif_info(self):
+        self.preview_seconds, self.preview_dims = None, (None, None)
+        self.preview_gif_original, self.preview_gif_bytes = False, None
+        self._refresh_gif_presets()
+        self._update_gif_hint()
 
     def _show_preview_image(self, pil, text=""):
         self._preview_ctk = self._ctk_image(pil or placeholder_image(PREVIEW_SIZE), PREVIEW_SIZE)
@@ -556,6 +689,7 @@ class App(ctk.CTk):
         self.preview_title.configure(text="")
         self.preview_meta.configure(text="")
         self._default_quality_options()
+        self._forget_preview_gif_info()
         browser = self._browser_value()
 
         def work():
@@ -592,7 +726,22 @@ class App(ctk.CTk):
             bits.append(info["uploader"])
         if info.get("duration"):
             bits.append(info["duration"])
+        if info.get("gif_site"):
+            if info.get("gif_bytes"):
+                bits.append("GIF " + core.format_size(info["gif_bytes"]).lstrip("~"))
+            if info.get("video_bytes"):
+                bits.append("MP4 " + core.format_size(info["video_bytes"]).lstrip("~"))
         self.preview_meta.configure(text=shorten("  ·  ".join(bits), 70))
+        self.preview_seconds = info.get("seconds")
+        self.preview_dims = (info.get("width"), info.get("height"))
+        self.preview_gif_original = bool(info.get("gif_original"))
+        self.preview_gif_bytes = info.get("gif_bytes")
+        auto = info.get("gif_site") and self.mode_var.get() == "Video"
+        self._refresh_gif_presets("original" if info.get("gif_original") and info.get("gif_site") else None)
+        if auto:                                   # a GIF link: the natural thing to save is a GIF
+            self.mode_var.set("GIF")
+            self._on_mode_change("GIF")
+        self._update_gif_hint()
         if info.get("plans"):                       # real qualities + sizes for this video
             self._apply_quality_options(info["plans"], self.current_quality()["key"], True)
             self.plan_url = url
@@ -629,17 +778,52 @@ class App(ctk.CTk):
         use_plan = (self.plan_url == url) and not playlist     # sizes/streams belong to this exact link
         opts = dict(folder=str(folder), name=name, quality=q["key"], playlist=playlist,
                     browser=self._browser_value(), fmt=q["fmt"] if use_plan else None)
+        opts["mode"] = "video"
+        gif_label = history_label = ""
+        gif_choice = None
+        if self.mode_var.get() == "GIF":
+            start, end, problem = self._read_gif_times()
+            if problem:
+                messagebox.showwarning("GIF times", problem)
+                return
+            gif_choice = self._gif_choice()
+            if gif_choice == "original":
+                if start is not None or end is not None:
+                    messagebox.showwarning("GIF", "The original GIF can't be cut. Pick Small, Medium or Large to use "
+                                                  "From and To.")
+                    return
+                opts.update(mode="gif", gif_original=True, quality="GIF", fmt=None, playlist=False)
+                gif_label, history_label = "Original GIF", "GIF (original)"
+            else:
+                width, fps = core.GIF_PRESETS[gif_choice]
+                known = self.preview_seconds if self.preview_url == url else None
+                length, problem = core.gif_length(start, end, known)
+                if problem:
+                    messagebox.showwarning("GIF", problem)
+                    return
+                opts.update(mode="gif", gif_width=width, gif_fps=fps, gif_start=start, gif_end=end,
+                            gif_original=False, quality="GIF", fmt=None, playlist=False)
+                gif_label = f"GIF · {width} px · {fps} fps"
+                if start is not None or end is not None:
+                    gif_label += f" · {core.format_time(start or 0)}–{core.format_time((start or 0) + length)}"
+                w, h = self.preview_dims if self.preview_url == url else (None, None)
+                guess = core.estimate_gif_bytes(min(width, w) if w else width, fps, length, (h / w) if (w and h) else 0.5625)
+                gif_label += f" · roughly {core.format_size(guess).lstrip('~')}"
+                history_label = f"GIF {width} px"
         settings = core.load_settings()
-        settings.update({"folder": str(folder), "quality": opts["quality"],
+        settings.update({"folder": str(folder), "quality": q["key"] if opts["mode"] == "video" else settings.get("quality", q["key"]),
                          "browser": self.browser_var.get(), "cookies_path": self.cookies_path})
+        if gif_choice and gif_choice != "original":
+            settings["gif_preset"] = gif_choice
         core.save_settings(settings)
 
         info = self.preview_info if (self.preview_url == url and self.preview_info
                                      and "error" not in self.preview_info) else None
         title = info["title"] if info else url
         size_text = core.format_size(q["size"]) if (use_plan and q.get("size")) else ""
-        meta = " · ".join(b for b in (q["label"], size_text) if b)
+        meta = gif_label or " · ".join(b for b in (q["label"], size_text) if b)
         item = Item(url, title, meta, self.preview_thumb if info else None, opts, platform)
+        item.history_label = history_label
         item.wait_text = "Waiting in queue · " + meta
         item.text = item.wait_text
         self.items.append(item)
@@ -651,6 +835,8 @@ class App(ctk.CTk):
         self.name_entry.delete(0, "end")
         self.name_entry.configure(placeholder_text="File name (optional)")
         self.playlist_var.set(False)
+        self.gif_from_var.set("")
+        self.gif_to_var.set("")
         self.tabs.set("Queue")
         self._ensure_runner()
         self._update_summary()
@@ -841,9 +1027,9 @@ class App(ctk.CTk):
             item.text = "Downloading · " + prefix + " · ".join(bits)
             self.msgs.put(("refresh", item.id))
 
-        def on_status(text):
-            item.text = text
-            item.pct = 100.0 if text.startswith("Processing") else 0.0
+        def on_status(text, pct=None):
+            item.pct = pct if pct is not None else (100.0 if text.startswith("Processing") else 0.0)
+            item.text = f"{text} {item.pct:.0f}%" if (pct is not None and text.startswith("Making")) else text
             self.msgs.put(("refresh", item.id))
 
         res = job.run(item.url, item.opts, on_progress, on_status)
@@ -856,7 +1042,11 @@ class App(ctk.CTk):
                 item.status, item.pct = "Done", 100.0
                 item.files = list(res.files)
                 name = Path(res.files[-1]).name if res.files else "saved"
-                item.text = "Done · " + (res.resolution + " · " if res.resolution else "") + name
+                try:
+                    size_text = core.format_size(Path(res.files[-1]).stat().st_size).lstrip("~") + " · "
+                except OSError:
+                    size_text = ""
+                item.text = "Done · " + (res.resolution + " · " if res.resolution else "") + size_text + name
             else:
                 item.status, item.pct = "Failed", 0.0
                 item.text = res.error or "Download failed."
@@ -871,7 +1061,7 @@ class App(ctk.CTk):
             for f in (item.files or []):
                 core.add_history({
                     "title": item.title if len(item.files) == 1 else Path(f).stem,
-                    "file": f, "url": item.url, "quality": item.opts["quality"],
+                    "file": f, "url": item.url, "quality": item.history_label or item.opts["quality"],
                     "platform": item.platform, "date": now,
                 })
             self.msgs.put(("history",))

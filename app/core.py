@@ -14,6 +14,8 @@ import subprocess
 import sys
 import hashlib
 import tempfile
+import time
+from html.parser import HTMLParser
 import threading
 import urllib.request
 import uuid
@@ -237,6 +239,9 @@ def error_kind(raw: str) -> str:
     return "other"
 
 
+# Options the app uses itself; they are not yt-dlp settings and must never reach build_args()
+_APP_ONLY_OPTS = ("mode", "gif_width", "gif_fps", "gif_start", "gif_end", "gif_original")
+
 # Errors where trying a different way to download can help. The rest (login, private, removed...) can't be fixed by retrying.
 RETRYABLE_KINDS = {"403", "format", "ffmpeg", "other"}
 
@@ -288,6 +293,13 @@ def fetch_info(url: str, browser: str = "") -> dict:
     title / uploader / duration / thumbnail / is_playlist / count,
     or {"error": "plain-language message"}.
     """
+    try:                                   # Giphy / Tenor / direct .gif links are handled by the app itself
+        media = resolve_gif_link(url)
+    except Exception:
+        media = None
+    if media:
+        return _info_from_media(media)
+
     base = ytdlp_command()
     if not base:
         return {"error": "The downloader engine was not found."}
@@ -312,6 +324,13 @@ def fetch_info(url: str, browser: str = "") -> dict:
     if out.returncode != 0:
         errs = [ln for ln in out.stderr.splitlines() if ln.startswith("ERROR")]
         raw = errs[-1][6:].strip() if errs else "Could not read this link."
+        if error_kind(raw) == "unsupported":           # maybe a page that simply contains a GIF or a short video
+            try:
+                media = resolve_gif_link(url, scrape=True)
+            except Exception:
+                media = None
+            if media:
+                return _info_from_media(media)
         return {"error": friendly_error(raw)}
 
     try:
@@ -328,6 +347,9 @@ def fetch_info(url: str, browser: str = "") -> dict:
         plans = [] if is_playlist else plan_qualities(data)
     except Exception:
         plans = []
+    heights = [(_num(f.get("height")), _num(f.get("width"))) for f in (data.get("formats") or [])
+               if isinstance(f, dict) and _has_video(f)]
+    top_h, top_w = max(heights) if heights else (_num(data.get("height")), _num(data.get("width")))
     return {
         "title": data.get("title") or url,
         "uploader": data.get("uploader") or data.get("channel") or "",
@@ -336,6 +358,11 @@ def fetch_info(url: str, browser: str = "") -> dict:
         "is_playlist": is_playlist,
         "count": len(entries),
         "plans": plans,
+        "seconds": _num(data.get("duration")) or None,
+        "width": int(top_w) or None,
+        "height": int(top_h) or None,
+        "gif_site": False,
+        "gif_original": False,
     }
 
 
@@ -528,13 +555,14 @@ FALLBACK_SORT = "res,fps,+hdr,vcodec:h264,acodec:aac"
 
 def build_args(url, folder, name="", quality="Best available", playlist=False,
                browser="", ffmpeg_location=None, fmt=None, js_runtime=None,
-               sort=True, simple=False, impersonate=False):
+               sort=True, simple=False, impersonate=False, gif_height=0):
     """
     Everything after the yt-dlp program name.
       fmt         exact streams chosen by the app (falls back to the usual best if they fail)
       sort        use the app's own ranking for the fallback choice
       simple      only single-file formats (the most compatible way; used for retries)
       impersonate pretend to be a normal browser (helps with sites that block downloaders)
+      gif_height  when making a GIF: fetch only a small picture-only video of at most this height
     """
     args = [
         "--newline", "--progress", "--windows-filenames",
@@ -569,6 +597,8 @@ def build_args(url, folder, name="", quality="Best available", playlist=False,
     if quality.startswith("Audio"):
         args += ["-f", "b" if simple else "bestaudio/best", "-x", "--audio-format", "mp3",
                  "--audio-quality", f"{MP3_KBPS}K"]
+    elif gif_height and not simple:
+        args += ["-f", f"bv*[height<={gif_height}]/b[height<={gif_height}]/bv*/b", "-S", FALLBACK_SORT]
     elif simple or not ffmpeg_location:
         args += ["-f", (f"b[height<={cap}]/b" if cap else "b") + "/best"]
     else:
@@ -778,6 +808,254 @@ def launch_installer(path: str) -> None:
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# ------------------------------------------------------------------ GIFs
+#
+# "GIF" means two things here:
+#   * saving a GIF someone else made (Giphy, Tenor, a direct .gif link, X/Reddit/Imgur "GIFs" ...)
+#   * turning a piece of any video into a GIF (pick From / To, up to 30 seconds)
+
+GIF_MAX_SECONDS = 30
+GIF_PRESETS = {"Small": (320, 10), "Medium": (480, 15), "Large": (640, 20)}   # name -> (width in px, frames per second)
+GIF_ORIGINAL_LABEL = "Original GIF (as the site has it)"
+_GIF_BYTES_PER_PIXEL = 0.35            # rough average, only used for the size guess
+_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+_GIF_HOSTS = ("tenor.com", "giphy.com")
+
+
+def gif_preset_label(name: str) -> str:
+    w, fps = GIF_PRESETS[name]
+    return f"{name}  ·  {w} px  ·  {fps} fps"
+
+
+def parse_time(text):
+    """'90' -> 90.0, '1:30' -> 90.0, '01:02:03.5' -> 3723.5, '' -> None. Raises ValueError for junk."""
+    t = (text or "").strip().replace(",", ".")
+    if not t:
+        return None
+    parts = t.split(":")
+    if len(parts) > 3 or any(p.strip() == "" for p in parts):
+        raise ValueError(text)
+    total = 0.0
+    for part in parts:
+        total = total * 60 + float(part)       # float() raises ValueError for junk
+    if total < 0:
+        raise ValueError(text)
+    return total
+
+
+def format_time(seconds) -> str:
+    seconds = max(0, int(round(seconds or 0)))
+    h, rem = divmod(seconds, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+def estimate_gif_bytes(width, fps, seconds, aspect=0.5625) -> int:
+    """A rough guess: GIF sizes vary a lot with the picture (flat animation is small, film is big)."""
+    return int(width * (width * aspect) * fps * seconds * _GIF_BYTES_PER_PIXEL)
+
+
+def gif_length(start, end, duration):
+    """Seconds of video that will go into the GIF -> (length, '') or (None, 'message for the user')."""
+    s = start or 0.0
+    if duration and s >= duration:
+        return None, f"The start time is after the end of the video (it is {format_time(duration)} long)."
+    if end is not None:
+        length = end - s
+    elif start is not None:
+        length = min((duration - s) if duration else GIF_MAX_SECONDS, GIF_MAX_SECONDS)
+    elif duration:
+        if duration > GIF_MAX_SECONDS + 0.5:
+            return None, (f"This video is {format_time(duration)} long. Set From and To to choose up to "
+                          f"{GIF_MAX_SECONDS} seconds.")
+        length = duration
+    else:
+        length = GIF_MAX_SECONDS            # length unknown: never make more than the limit
+    if duration and end is not None:
+        length = min(length, duration - s)  # an end time past the end of the video just means "until the end"
+    if length <= 0:
+        return None, "The end time must be after the start time."
+    if length > GIF_MAX_SECONDS + 0.01:
+        return None, f"A GIF can be at most {GIF_MAX_SECONDS} seconds long."
+    return length, ""
+
+
+def build_gif_command(ffmpeg, src, out, start=None, length=None, width=480, fps=15) -> list:
+    """ffmpeg command for a good-looking GIF (its own 256-colour palette per clip, no upscaling)."""
+    vf = (f"fps={int(fps)},scale='min({int(width)},iw)':-2:flags=lanczos,split[a][b];"
+          "[a]palettegen=stats_mode=diff[p];"
+          "[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle")
+    cmd = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+           "-progress", "pipe:1", "-nostats"]
+    if start:
+        cmd += ["-ss", f"{start:.3f}"]
+    cmd += ["-i", str(src)]
+    if length:
+        cmd += ["-t", f"{length:.3f}"]
+    cmd += ["-vf", vf, "-an", "-loop", "0", str(out)]
+    return cmd
+
+
+def ffmpeg_exe():
+    d = ffmpeg_dir()
+    if d:
+        p = Path(d) / _exe("ffmpeg")
+        if p.exists():
+            return str(p)
+    return shutil.which("ffmpeg")
+
+
+def _unique_path(path: Path) -> Path:
+    n, cand = 1, path
+    while cand.exists():
+        cand = path.with_name(f"{path.stem} ({n}){path.suffix}")
+        n += 1
+    return cand
+
+
+# ---- finding the GIF / video file behind a Giphy, Tenor or similar link ------------------------------
+
+class _MetaParser(HTMLParser):
+    """Collects <meta property/name=... content=...> tags."""
+
+    def __init__(self):
+        super().__init__()
+        self.meta = {}
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "meta":
+            return
+        a = {k.lower(): (v or "") for k, v in attrs}
+        key = (a.get("property") or a.get("name") or "").lower()
+        if key and a.get("content"):
+            self.meta.setdefault(key, []).append(a["content"].strip())
+
+
+def _is_http(u) -> bool:
+    return isinstance(u, str) and u.lower().startswith(("http://", "https://"))
+
+
+def scrape_media(html: str) -> dict:
+    """Pull the GIF / video addresses out of a page's meta tags (og:image, og:video, twitter:player:stream ...)."""
+    parser = _MetaParser()
+    try:
+        parser.feed(html)
+    except Exception:
+        pass
+    meta = parser.meta
+
+    def urls(*keys):
+        for k in keys:
+            for v in meta.get(k, []):
+                if _is_http(v):
+                    yield v
+
+    gif = next((u for u in urls("og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src")
+                if urlparse(u).path.lower().endswith(".gif")), None)
+    videos = list(urls("twitter:player:stream", "og:video:secure_url", "og:video", "og:video:url"))
+    video = (next((u for u in videos if urlparse(u).path.lower().endswith(".mp4")), None)
+             or next((u for u in videos if urlparse(u).path.lower().endswith(".webm")), None)
+             or (videos[0] if videos else None))
+    if not (gif or video):
+        return {}
+
+    def num(*keys):
+        for k in keys:
+            for v in meta.get(k, []):
+                if v.isdigit():
+                    return int(v)
+        return None
+
+    title = next(iter(meta.get("og:title", []) + meta.get("twitter:title", [])), "")
+    title = re.split(r"\s+GIF\b|\s*[-–|]\s*(?:Tenor|GIPHY)\b", title, maxsplit=1, flags=re.I)[0].strip() or title
+    return {"gif": gif, "video": video, "title": title,
+            "width": num("og:image:width", "og:video:width"), "height": num("og:image:height", "og:video:height")}
+
+
+def _fetch_html(url: str, limit=2_500_000) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": _BROWSER_UA, "Accept-Language": "en"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read(limit)
+        charset = resp.headers.get_content_charset() or "utf-8"
+    return raw.decode(charset, "replace")
+
+
+def _giphy_title(slug: str, gif_id: str) -> str:
+    words = slug[: -len(gif_id)].strip("-").replace("-", " ").strip() if slug.endswith(gif_id) else slug
+    return words.title() or "Giphy GIF"
+
+
+def resolve_gif_link(url: str, scrape: bool = False):
+    """
+    For links the download engine can't read but that are really a GIF (or a tiny looping video):
+    Giphy and Tenor pages, direct .gif files. Returns {"gif", "video", "title", ...} or None.
+    scrape=True also reads any page's meta tags as a last resort.
+    """
+    p = urlparse(url)
+    host = (p.netloc or "").lower().split(":")[0]
+    path = p.path or ""
+    stem = Path(path).stem or "gif"
+
+    # a direct .gif file
+    if path.lower().endswith(".gif"):
+        video = None
+        if host.endswith("giphy.com"):
+            m = re.match(r"^/media/(.+)/giphy\.gif$", path, re.I)
+            if m:
+                video = p._replace(path=f"/media/{m.group(1)}/giphy.mp4", query="").geturl()
+            m = re.match(r"^/([A-Za-z0-9]{6,30})\.gif$", path) if host == "i.giphy.com" else None
+            if m:
+                video = f"https://media.giphy.com/media/{m.group(1)}/giphy.mp4"
+        return {"gif": url, "video": video, "title": stem, "site": host}
+
+    # a Giphy page
+    if host == "giphy.com" or host.endswith(".giphy.com"):
+        m = re.match(r"^/(?:gifs|stickers|embed|gif)/(?:[^/]*-)?([A-Za-z0-9]{6,30})/?$", path)
+        if m:
+            gid = m.group(1)
+            base = f"https://media.giphy.com/media/{gid}/giphy"
+            return {"gif": base + ".gif", "video": base + ".mp4", "site": "Giphy",
+                    "title": _giphy_title(path.strip("/").split("/")[-1], gid)}
+
+    if scrape or host in _GIF_HOSTS or host.endswith(".tenor.com") or host.endswith(".giphy.com"):
+        if p.scheme in ("http", "https"):
+            media = scrape_media(_fetch_html(url))
+            if media:
+                media["site"] = host
+                return media
+    return None
+
+
+def _head_size(url: str):
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": _BROWSER_UA})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            n = int(resp.headers.get("Content-Length") or 0)
+            return n or None
+    except Exception:
+        return None
+
+
+def _info_from_media(media: dict) -> dict:
+    return {
+        "title": media.get("title") or "GIF",
+        "uploader": str(media.get("site") or "").replace("www.", ""),
+        "duration": "",
+        "thumbnail": media.get("gif") or "",
+        "is_playlist": False,
+        "count": 0,
+        "plans": [],
+        "seconds": None,
+        "width": media.get("width"),
+        "height": media.get("height"),
+        "gif_site": True,
+        "gif_original": bool(media.get("gif")),
+        "gif_bytes": _head_size(media["gif"]) if media.get("gif") else None,
+        "video_bytes": _head_size(media["video"]) if media.get("video") else None,
+    }
+
+
 class Result:
     def __init__(self):
         self.ok = False
@@ -811,7 +1089,7 @@ class Job:
         # folder so a video you already saved with the same name can never be touched.
         final_folder = Path(opts["folder"])
         tmp_dir = None
-        run_opts = dict(opts)
+        run_opts = {k: v for k, v in opts.items() if k not in _APP_ONLY_OPTS}
         if opts.get("quality", "").startswith("Audio"):
             tmp_dir = final_folder / (".vd_tmp_" + uuid.uuid4().hex[:8])
             run_opts["folder"] = str(tmp_dir)
@@ -896,18 +1174,11 @@ class Job:
                           "only_if": ("403", "forbidden", "cloudflare", "impersonat")})
         return steps
 
-    def run(self, url, opts, on_progress=None, on_status=None) -> Result:
+    def _download_with_retries(self, base, url, opts, on_progress=None, on_status=None) -> Result:
         if self.cancelled:
             res = Result()
             res.cancelled = True
             return res
-        base = ytdlp_command()
-        if not base:
-            res = Result()
-            res.raw = res.error = "The downloader engine (yt-dlp) was not found. Please reinstall the app."
-            res.kind = "other"
-            return res
-
         log, seen_errors, last, previous, tried = [], "", None, None, 0
         for variant in self._variants(opts):
             if self.cancelled:
@@ -937,3 +1208,243 @@ class Job:
         last.attempts = tried
         last.cancelled = last.cancelled or self.cancelled
         return last
+
+    # ================================================================ GIFs
+    def run(self, url, opts, on_progress=None, on_status=None) -> Result:
+        """Download (or make a GIF from) one link, trying other ways if the first one fails."""
+        if self.cancelled:
+            res = Result()
+            res.cancelled = True
+            return res
+        base = ytdlp_command()
+        try:
+            media = resolve_gif_link(url)           # Giphy / Tenor / direct .gif: the app handles these itself
+        except Exception:
+            media = None
+        if media:
+            return self._run_media(media, opts, on_progress, on_status)
+        if not base:
+            res = Result()
+            res.raw = res.error = "The downloader engine (yt-dlp) was not found. Please reinstall the app."
+            res.kind = "other"
+            return res
+
+        if opts.get("mode") == "gif":
+            res = self._run_gif(base, url, opts, on_progress, on_status)
+        else:
+            res = self._download_with_retries(base, url, opts, on_progress, on_status)
+        if not res.ok and not res.cancelled and res.kind == "unsupported":
+            try:                                    # maybe the page simply contains a GIF or a short video
+                media = resolve_gif_link(url, scrape=True)
+            except Exception:
+                media = None
+            if media:
+                return self._run_media(media, opts, on_progress, on_status)
+        return res
+
+    # ---- a video from any site (via yt-dlp) -> GIF
+    def _run_gif(self, base, url, opts, on_progress, on_status) -> Result:
+        folder = Path(opts["folder"])
+        width = int(opts.get("gif_width") or 480)
+        height_cap = 720 if width > 480 else 480
+        tmp = folder / (".vd_gif_" + uuid.uuid4().hex[:8])
+        dl = {k: v for k, v in opts.items() if not k.startswith("gif_") and k != "mode"}
+        dl.update(folder=str(tmp), name="", playlist=False, fmt=None,
+                  quality=f"{height_cap}p", gif_height=height_cap)
+        res = self._download_with_retries(base, url, dl, on_progress, on_status)
+        try:
+            if not res.ok or not res.files:
+                if res.ok:
+                    res.ok, res.error = False, "Nothing was downloaded."
+                return res
+            src = Path(res.files[-1])
+            stem = clean_filename(opts.get("name") or "") or src.stem
+            return self._finish_gif(src, folder, stem, opts, res, on_status)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _finish_gif(self, src, folder, stem, opts, res, on_status) -> Result:
+        """Cut + convert the downloaded file into folder/<stem>.gif. Fills in res."""
+        def fail(msg, kind="ffmpeg"):
+            res.ok, res.files, res.error, res.raw, res.kind = False, [], msg, msg, kind
+            return res
+
+        ffmpeg = ffmpeg_exe()
+        if not ffmpeg:
+            return fail("ffmpeg was not found, so a GIF can't be made. Please reinstall the app.")
+        duration, sw, sh = self._probe(ffmpeg, src)
+        start, end = opts.get("gif_start"), opts.get("gif_end")
+        length, problem = gif_length(start, end, duration)
+        if problem:
+            return fail(problem, "other")
+        width = int(opts.get("gif_width") or 480)
+        fps = int(opts.get("gif_fps") or 15)
+        folder.mkdir(parents=True, exist_ok=True)
+        out = _unique_path(folder / f"{stem[:120]}.gif")
+        if on_status:
+            on_status("Making the GIF...", 0.0)
+        ok, err = self._convert_gif(ffmpeg, src, out, start, length, width, fps, on_status)
+        if self.cancelled:
+            out.unlink(missing_ok=True)
+            res.cancelled, res.ok, res.files = True, False, []
+            return res
+        if not ok:
+            out.unlink(missing_ok=True)
+            return fail(err)
+        res.ok, res.kind, res.error, res.raw = True, "", "", ""
+        res.files = [str(out)]
+        if sw and sh:
+            ow = min(width, sw)
+            res.resolution = f"{ow}x{int(round(sh * ow / sw / 2) * 2)}"
+        return res
+
+    @staticmethod
+    def _probe(ffmpeg, src):
+        """(duration in seconds or None, width, height) of a media file."""
+        try:
+            r = subprocess.run([ffmpeg, "-hide_banner", "-i", str(src)], capture_output=True, text=True,
+                               timeout=30, creationflags=NO_WINDOW, stdin=subprocess.DEVNULL,
+                               encoding="utf-8", errors="replace")
+        except (OSError, subprocess.SubprocessError):
+            return None, None, None
+        text = r.stderr or ""
+        dur = None
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+        if m:
+            dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        w = h = None
+        v = re.search(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b", text)
+        if v:
+            w, h = int(v.group(1)), int(v.group(2))
+        return dur, w, h
+
+    def _convert_gif(self, ffmpeg, src, out, start, length, width, fps, on_status):
+        cmd = build_gif_command(ffmpeg, src, out, start, length, width, fps)
+        total = length
+        lines = []
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                         errors="replace", creationflags=NO_WINDOW)
+            for raw in self.proc.stdout:
+                line = raw.strip()
+                if line.startswith(("out_time_us=", "out_time_ms=")):
+                    try:
+                        t = int(line.split("=", 1)[1]) / 1_000_000
+                    except ValueError:
+                        continue
+                    if total and on_status:
+                        on_status("Making the GIF...", min(99.0, t / total * 100))
+                elif "=" not in line and line:
+                    lines.append(line)
+            code = self.proc.wait()
+        except OSError as e:
+            return False, f"Could not start ffmpeg: {e}"
+        if self.cancelled:
+            return False, "cancelled"
+        if code != 0 or not out.exists() or out.stat().st_size == 0:
+            if code == 0:
+                return False, "The chosen time range doesn't contain any video. Check From and To."
+            return False, "ffmpeg could not make the GIF: " + (lines[-1] if lines else f"code {code}")
+        return True, ""
+
+    # ---- a GIF / video file with a known address (Giphy, Tenor, direct links, scraped pages)
+    def _run_media(self, media, opts, on_progress, on_status) -> Result:
+        res = Result()
+        folder = Path(opts["folder"])
+        folder.mkdir(parents=True, exist_ok=True)
+        stem = (clean_filename(opts.get("name") or "") or clean_filename(media.get("title") or "") or "gif")[:120]
+        referer = f"{urlparse(media.get('gif') or media.get('video')).scheme}://{urlparse(media.get('gif') or media.get('video')).netloc}/"
+        tmp = folder / (".vd_gif_" + uuid.uuid4().hex[:8])
+
+        def fail(msg, kind="network"):
+            res.ok, res.files, res.error, res.raw, res.kind = False, [], msg, msg, kind
+            return res
+
+        try:
+            if opts.get("mode") == "gif":
+                trimmed = opts.get("gif_start") is not None or opts.get("gif_end") is not None
+                if opts.get("gif_original") and media.get("gif") and not trimmed:
+                    out = _unique_path(folder / f"{stem}.gif")
+                    ok, err = self._http_download(media["gif"], out, on_progress, referer)
+                    if self.cancelled:
+                        out.unlink(missing_ok=True)
+                        res.cancelled = True
+                        return res
+                    if not ok:
+                        out.unlink(missing_ok=True)
+                        return fail(err)
+                    res.ok, res.files = True, [str(out)]
+                    if media.get("width") and media.get("height"):
+                        res.resolution = f"{media['width']}x{media['height']}"
+                    return res
+                src_url = media.get("video") or media.get("gif")
+                ext = Path(urlparse(src_url).path).suffix or ".mp4"
+                tmp.mkdir(parents=True, exist_ok=True)
+                src = tmp / f"source{ext}"
+                ok, err = self._http_download(src_url, src, on_progress, referer)
+                if self.cancelled:
+                    res.cancelled = True
+                    return res
+                if not ok:
+                    return fail(err)
+                return self._finish_gif(src, folder, stem, opts, res, on_status)
+
+            # saving it as a video: the small looping video is better than the big GIF
+            src_url = media.get("video") or media.get("gif")
+            ext = Path(urlparse(src_url).path).suffix or ".mp4"
+            out = _unique_path(folder / f"{stem}{ext}")
+            ok, err = self._http_download(src_url, out, on_progress, referer)
+            if self.cancelled:
+                out.unlink(missing_ok=True)
+                res.cancelled = True
+                return res
+            if not ok:
+                out.unlink(missing_ok=True)
+                return fail(err)
+            res.ok, res.files = True, [str(out)]
+            if media.get("width") and media.get("height"):
+                res.resolution = f"{media['width']}x{media['height']}"
+            return res
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _http_download(self, url, dest, on_progress=None, referer=None, max_bytes=300 * 1024 * 1024):
+        """Download one file. Returns (ok, error message)."""
+        if not _is_http(url):
+            return False, "This link doesn't point to a downloadable file."
+        headers = {"User-Agent": _BROWSER_UA, "Accept": "*/*"}
+        if referer:
+            headers["Referer"] = referer
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as fh:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype.startswith("text/html"):
+                    return False, "The link opened a web page, not a file. Try the link of the GIF or video itself."
+                total = int(resp.headers.get("Content-Length") or 0)
+                done, t0, last_report = 0, time.time(), 0.0
+                while True:
+                    if self.cancelled:
+                        return False, "cancelled"
+                    chunk = resp.read(128 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    done += len(chunk)
+                    if done > max_bytes:
+                        return False, "The file is too big (over 300 MB)."
+                    now = time.time()
+                    if on_progress and total and now - last_report > 0.1:
+                        last_report = now
+                        speed = done / max(now - t0, 0.001)
+                        eta = (total - done) / speed if speed else 0
+                        on_progress(done / total * 100, f"{speed / 1048576:.1f}MiB/s",
+                                    format_time(eta).rjust(5, "0"), 1)
+        except Exception as e:
+            return False, f"Couldn't download the file: {e}"
+        if str(dest).lower().endswith(".gif"):
+            with open(dest, "rb") as fh:
+                if fh.read(4) != b"GIF8":
+                    return False, "That link didn't return a real GIF file."
+        return True, ""
