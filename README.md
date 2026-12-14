@@ -1,100 +1,79 @@
-# Video Downloader (for the person who builds and shares it)
+# Video Downloader - How to use
 
-A modern Windows app (built with CustomTkinter): paste a link (YouTube, Twitter/X, many other sites), see a preview, add it to a queue with a progress bar per video, and find it again in the History tab. Light, dark and system themes.
-People who use it install it with a normal Setup.exe. They do NOT need Python, ffmpeg or a terminal.
+## Install
+1. Download **VideoDownloader-Setup.exe** and double-click it.
+2. Windows may show a blue box: **"Windows protected your PC"**. This is normal for new apps.
+   Click **More info**, then **Run anyway**.
+3. Press Next until it finishes. You'll get a shortcut on your desktop.
+4. The first time you open the app, read the short notice and tick **I understand**.
 
-## What is inside
+## Download a video
+1. Copy the video link from your browser.
+2. In the app, press **Paste** (or paste into the link box). After a moment a **preview** with the picture and title appears.
+3. Choose the **Quality**. Each choice shows its **file size** (for example `1080p60 · ~215 MB`), so you can check before downloading. Pick **Audio only (MP3)** for music. Downloads go to your Downloads folder by default.
+4. Press **ADD TO QUEUE** (or press Enter). The download starts by itself.
 
-| Path | What it is |
-|---|---|
-| `app/video_downloader.py` | The window (CustomTkinter): preview, queue, history, theme |
-| `app/core.py` | The engine: runs yt-dlp, picks the best streams, estimates sizes, checks for app updates |
-| `app/build_info.py` | Version + repository name. The GitHub build rewrites it automatically; the committed copy is only a placeholder |
-| `installer/installer.iss` | Recipe for the Setup.exe (Inno Setup) |
-| `.github/workflows/build.yml` | Makes GitHub build the Setup.exe for you, for free |
-| `requirements.txt` | Python packages needed to run or build it (`pip install -r requirements.txt`) |
-| `build_local.bat` | Alternative: build on your own Windows PC |
-| `app/icon.ico` | The app icon (replace it with your own .ico if you like) |
-| `USER-GUIDE.md` | Plain-language guide you can give to users |
+The window is arranged in numbered steps: **01 Source** (the link and its preview), **02 Format** (video or GIF, and the quality), **03 Save to** (the folder). Press **+ More options** for the rarely needed things: a file name of your own, downloading a whole playlist, the platform, and **Browser login**.
 
-## Way 1 (recommended): let GitHub build it
+You can keep adding more links. Videos download **one at a time, in order**, and each has its own progress bar.
 
-1. Create a free account at github.com and make a **new repository** (public is simplest and free).
-2. Upload everything in this folder to it. Easiest with **GitHub Desktop**: add the folder, press *Publish repository*. The hidden `.github` folder must be included.
-3. In the repository open the **Actions** tab, choose **Build Windows installer**, press **Run workflow**, enter a version (for example `1.0.0`).
-4. After a few minutes, open the finished run and download the **VideoDownloader** artifact. It holds `VideoDownloader-Setup.exe` and a portable zip.
-5. To publish a proper download page for other people: create a tag instead, for example `v1.0.0` (GitHub Desktop: *Repository > Create tag*, then push). The workflow then creates a **Release** with the files attached. Share that Releases link.
+## Quality and file types
+- **Best available** gives the sharpest picture the video offers, up to 4K when it exists.
+- Videos up to 1080p are saved as **.mp4**, which opens everywhere. Very high resolutions (1440p and 4K) may be saved as **.mkv**.
+  If a .mkv doesn't play, open it with the free **VLC** player.
+- Sizes are estimates (marked with ~). The real file can differ a little.
 
-To ship an update, change the code, push, and create a new tag such as `v1.1.0` (use a higher number than before). People install the new Setup.exe over their old version; settings and history are kept.
+## GIFs
+Next to **Quality** there is a **Save as** switch: **Video** or **GIF**.
 
-## Way 2: build on your own PC
+**Save a GIF that already exists** (Giphy, Tenor, or a direct link ending in `.gif`):
+- Paste the link. The app switches to **GIF** by itself and offers **Original GIF**, which saves the file exactly as the site has it.
+- Choose **Video** instead to get the small looping MP4, which is usually much smaller and sharper than the GIF.
 
-Install Python (tick "Add Python to PATH") and optionally Inno Setup 6, then double-click `build_local.bat`.
-Without Inno Setup you still get a ready-to-run folder in `dist\VideoDownloader`.
+**Turn any video into a GIF** (YouTube, X, Reddit, ...):
+1. Paste the link and choose **GIF**.
+2. Pick a size: **Small** (320 px), **Medium** (480 px) or **Large** (640 px). Bigger means a bigger file.
+3. For a long video, type where the clip starts and ends in **From** and **To**, like `1:05` and `1:10`. A GIF can be up to **30 seconds**.
+   Short clips (for example GIFs from X) need no times.
+4. Press **Add to queue**. A rough size guess is shown first. GIFs vary a lot, so treat it as a guess.
 
-## Try it without building (for you, while developing)
+Good to know: GIFs have no sound, are limited to 256 colours, and get big quickly. They never come out larger than the original picture.
 
-```
-pip install -r requirements.txt
-pip install yt-dlp
-python app\video_downloader.py
-```
-You also need ffmpeg on your PATH for HD merging and MP3 (`winget install ffmpeg`). The installed app has its own copy.
+## Videos from X (Twitter)
+- Paste the link of the post itself (`x.com/name/status/...`). If the video is in a quoted post or a reply, use that post's link.
+- Files are named like `Name - post text [id].mp4`, so two posts never overwrite each other.
+- The app picks the sharpest version X offers. After a download the card shows the real size, for example
+  `Done · 1280x720 · ...`. X itself stores most videos at 720p (some at 1080p), so that is the top quality available.
+  The app can't add detail that isn't in the original.
+- If one way of downloading fails, the app automatically tries other ways before it gives up.
 
-## In-app updates (like VS Code)
+## The Queue
+- **Cancel** stops a video. **Retry** tries again if something failed.
+- **Show file** opens the folder with the finished video selected.
+- **Remove** takes it off the list, and **Clear finished** tidies the whole list. Your videos are never deleted.
 
-When the app starts it asks GitHub for your newest **Release**. If its version is higher than the installed one,
-a banner appears: **Update now / What's new / Later**. "Update now" downloads `VideoDownloader-Setup.exe`,
-checks it against the published `.sha256` checksum, installs it quietly, and reopens the app.
+## The History tab
+Every finished download is listed here with its date. Press **Show file** to find it again.
 
-What it needs from you:
-- The repository must be **public** (the app asks GitHub without logging in).
-- Every release must be made by pushing a **tag with a higher number** (`v1.2.0`, then `v1.2.1`, ...).
-  The version inside the app comes from the tag, and the repository name from GitHub, automatically.
-- The release must contain `VideoDownloader-Setup.exe` and `VideoDownloader-Setup.exe.sha256` (the workflow does this).
-- Nothing is ever downloaded from anywhere except `github.com/<your repo>/releases/download/`.
-- Anyone who installed the old version (before in-app updates existed) must install this version by hand once;
-  from then on updates are one click.
+## Updating the app
+When a new version is out, a blue bar appears at the top: **Version X is available**.
+Press **Update now**. The app downloads the update, installs it by itself, and opens again. Your settings and history are kept.
+Wait until your downloads finish first. **Later** hides the bar until you next open the app.
 
-## How it works (so you can change it)
+## Light and dark theme
+Use the **System / Light / Dark** switch in the top right corner.
 
-- The first time someone opens the app, a short "Before you start" notice appears. They must tick "I understand" to continue; the choice is saved in `settings.json`. The wording is `NOTICE_TEXT` at the top of `app/video_downloader.py`.
+## If something goes wrong
+- **Update downloader** (bottom right): updates the hidden download engine, not the app. Press it first when a download that used to work fails. YouTube and X change often and this fixes most problems. The app also does it by itself every time it starts.
+- **"Needs you to be signed in" (age-restricted or sensitive posts, some Instagram or Facebook videos):**
+  sign in to the site in **Firefox**, then open **+ More options**, choose **firefox** under **Browser login** and press **Retry** on the card.
+  Chrome and Edge often can't share their login with other programs, so Firefox works best.
+  Another way: pick **cookies.txt file...** under Browser login (in **+ More options**) and choose a cookies file exported from your browser
+  (for example with the free "Get cookies.txt LOCALLY" extension). Treat that file like a password.
+- **Anything else that fails:** press **Copy error** on the card and send the text to the person who made the app.
+  It contains the exact reason and the version numbers they need.
+- **"Couldn't reach the site":** check your internet connection.
+- **Video not available:** it may be private, removed or blocked in your country.
 
-- The app runs `yt-dlp.exe` and `ffmpeg.exe` from its `bin` folder.
-- On first start, `yt-dlp.exe` is copied to `%LOCALAPPDATA%\VideoDownloader\`. The app runs `yt-dlp -U` on every start,
-  so users get fixes automatically when YouTube or X change. No new Setup.exe is needed for that.
-- Settings, the download history (`history.json`) and the theme are saved in the same folder.
-- Pasting a link runs a quick lookup (`yt-dlp --dump-single-json`) to get the title, thumbnail and every available quality.
-- The app chooses the exact video + audio streams itself: highest resolution, 60 fps preferred, HDR avoided (it looks washed out on normal screens), H.264 + AAC up to 1080p (plays everywhere), VP9 + Opus above that. Those same streams are what the size list shows, so the sizes match what gets downloaded.
-- If a download fails, `Job.run` (core.py) automatically retries in other ways: the app's own streams, then yt-dlp's own pick,
-  then plain single files, then browser impersonation (only after a 403). It stops early when retrying can't help
-  (login needed, private, removed...). Errors are sorted into types (`error_kind`) and explained in plain language.
-  **Copy error** on a failed card copies the exact yt-dlp message, the tried steps and the versions, ready to paste to you.
-- For X/Twitter the app prefers the plain single-file `http-...` videos (no merging needed) and still uses a 1080p HLS stream when X offers one.
-  File names are `title [id]` with the title cut to 90 characters.
-- Login-only content: Browser login supports Firefox/Edge/Chrome/Brave, or a `cookies.txt` file (works when Chrome's login can't be read).
-- **GIFs** (`core.py`, section "GIFs"): *Save as: GIF* either saves an existing GIF or makes one from a video.
-  - Giphy, Tenor and direct `.gif` links are not supported by yt-dlp, so the app reads them itself (`resolve_gif_link`):
-    Giphy file addresses follow a fixed pattern (`media.giphy.com/media/<id>/giphy.gif|mp4`); other pages are read through
-    their `og:image` / `og:video` / `twitter:player:stream` tags (Tenor works this way). Pages yt-dlp rejects as unsupported get the same treatment.
-  - Making a GIF: yt-dlp fetches a small picture-only video, then ffmpeg cuts it (`-ss`, `-t`) and converts it with a per-clip palette
-    (`palettegen` + `paletteuse`, never upscaled). Limits: 30 seconds, 320/480/640 px at 10/15/20 fps. These need only the bundled LGPL ffmpeg.
-  - The size shown is a rough guess (`estimate_gif_bytes`); the real size depends on the picture.
-- Files are `.mp4` when the streams allow it, otherwise `.mkv` (for example 4K VP9/Opus). VLC plays both.
-- YouTube needs a JavaScript runtime for full quality. The installer bundles **Deno** in `bin\deno.exe` and yt-dlp is told where it is.
-- Downloads run one at a time. MP3 downloads work in a private temp folder, so they can never delete a video you already saved.
-- The Setup.exe installs per user (no admin password needed).
-
-## Things to know before sharing
-
-- **Windows SmartScreen:** because the installer is not code-signed (certificates cost money), Windows shows
-  "Windows protected your PC". Users click **More info > Run anyway**. Tell them in advance (see USER-GUIDE.md).
-- **Antivirus:** PyInstaller apps are sometimes flagged by mistake. Submitting the file to Microsoft Defender's false-positive form helps.
-- **Size:** the installer is large (roughly 100-200 MB) because ffmpeg is included.
-- **Rules:** YouTube's and X's terms don't allow downloading without their permission, and copyright law applies.
-  Sharing with friends and classmates for personal use is one thing; a public site or heavy promotion can bring
-  complaints or takedowns, and you must not charge money or run ads on it. This is general information, not legal advice.
-- **ffmpeg license:** the build uses an LGPL version of FFmpeg and ships `THIRD-PARTY-NOTICES.txt`. Keep that file.
-- **Not tested on Windows by me:** the engine and the window were tested on Linux with local files. The Windows-specific
-  parts (installer, PyInstaller build, SmartScreen behavior, Chrome login on Windows) are written carefully but need
-  one real run on your PC before you share.
+## Please
+Only download videos you own, that are free to use, or that you have permission to save.

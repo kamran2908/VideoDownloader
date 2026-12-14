@@ -555,7 +555,7 @@ FALLBACK_SORT = "res,fps,+hdr,vcodec:h264,acodec:aac"
 
 def build_args(url, folder, name="", quality="Best available", playlist=False,
                browser="", ffmpeg_location=None, fmt=None, js_runtime=None,
-               sort=True, simple=False, impersonate=False, gif_height=0):
+               sort=True, simple=False, impersonate=False, gif_height=0, out_file=None):
     """
     Everything after the yt-dlp program name.
       fmt         exact streams chosen by the app (falls back to the usual best if they fail)
@@ -574,6 +574,8 @@ def build_args(url, folder, name="", quality="Best available", playlist=False,
         "--print", "after_move:[RES]%(width)s|%(height)s",
         "-P", str(folder),
     ]
+    if out_file:   # the same paths again, written to a file as UTF-8 (the console can garble special characters)
+        args += ["--print-to-file", "after_move:%(filepath)s", str(out_file)]
 
     if ffmpeg_location:
         args += ["--ffmpeg-location", ffmpeg_location]
@@ -1056,6 +1058,29 @@ def _info_from_media(media: dict) -> dict:
     }
 
 
+def existing_outputs(files, folder, since, recursive=False) -> list:
+    """
+    The files a download really produced. Printed paths are trusted only if they exist; if none do
+    (for example because special characters in the name got garbled on the way), fall back to whatever
+    new, finished file appeared in the folder since the download started.
+    """
+    ok = [str(f) for f in files if f and Path(f).exists()]
+    if ok:
+        return ok
+    found = []
+    try:
+        for p in (Path(folder).rglob("*") if recursive else Path(folder).glob("*")):
+            if p.is_file() and p.suffix.lower() not in (".part", ".ytdl", ".temp", ".txt") \
+                    and not p.name.startswith(".vd_") and p.stat().st_mtime >= since:
+                found.append(p)
+    except OSError:
+        pass
+    found.sort(key=lambda q: q.stat().st_mtime)
+    if not recursive and found:
+        found = found[-1:]                      # one video was downloaded: the newest file is it
+    return [str(q) for q in found]
+
+
 class Result:
     def __init__(self):
         self.ok = False
@@ -1090,6 +1115,9 @@ class Job:
         final_folder = Path(opts["folder"])
         tmp_dir = None
         run_opts = {k: v for k, v in opts.items() if k not in _APP_ONLY_OPTS}
+        started = time.time() - 2
+        paths_file = data_dir() / f"paths_{uuid.uuid4().hex[:8]}.txt"
+        run_opts["out_file"] = str(paths_file)
         if opts.get("quality", "").startswith("Audio"):
             tmp_dir = final_folder / (".vd_tmp_" + uuid.uuid4().hex[:8])
             run_opts["folder"] = str(tmp_dir)
@@ -1145,6 +1173,18 @@ class Job:
             if tmp_dir:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
             return res
+
+        try:                                   # prefer the exact paths yt-dlp wrote to the file
+            written = [ln.strip() for ln in paths_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                       if ln.strip()]
+            if written:
+                res.files = written
+        except OSError:
+            pass
+        finally:
+            paths_file.unlink(missing_ok=True)
+        if code == 0 and not self.cancelled:
+            res.files = existing_outputs(res.files, run_opts["folder"], started, bool(run_opts.get("playlist")))
 
         if tmp_dir:
             if code == 0 and not self.cancelled:
@@ -1258,6 +1298,10 @@ class Job:
                     res.ok, res.error = False, "Nothing was downloaded."
                 return res
             src = Path(res.files[-1])
+            if not src.exists():
+                left = [q for q in tmp.glob("*") if q.is_file() and q.suffix.lower() not in (".part", ".ytdl")]
+                if left:
+                    src = max(left, key=lambda q: q.stat().st_size)
             stem = clean_filename(opts.get("name") or "") or src.stem
             return self._finish_gif(src, folder, stem, opts, res, on_status)
         finally:
