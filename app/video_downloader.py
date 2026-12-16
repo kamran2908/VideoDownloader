@@ -1544,6 +1544,8 @@ class App(ctk.CTk):
                 except OSError:
                     size_text = ""
                 item.text = "Done · " + (res.resolution + " · " if res.resolution else "") + size_text + name
+                if name.lower().endswith((".mkv", ".webm")):       # these often do not open in WhatsApp or on phones
+                    item.text += "   (MKV/WEBM: may not play everywhere - pick 1080p or lower for an MP4)"
             else:
                 item.status, item.pct = "Failed", 0.0
                 item.text = res.error or "Download failed."

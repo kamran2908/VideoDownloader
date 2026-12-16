@@ -436,8 +436,8 @@ def fetch_thumbnail(url: str):
 # default ranking decide) so that:
 #   * the size shown to the user is the size of the streams we will really download,
 #   * HDR versions (which look washed-out on normal screens) are avoided,
-#   * 60 fps is preferred, and
-#   * up to 1080p we prefer H.264 + AAC (plays everywhere), above that VP9/AV1.
+#   * 60 fps is preferred (but never at the cost of compatibility), and
+#   * up to 1080p we prefer H.264 + AAC (plays everywhere, saves as .mp4), above that VP9/AV1.
 
 def _num(x, default=0.0):
     try:
@@ -508,13 +508,18 @@ def _video_rank(f, bucket):
     smooth = 1 if _num(f.get("fps")) >= 50 else 0
     if bucket <= 1080:
         codec = {"avc": 4, "vp9": 3, "av1": 2, "hevc": 1}.get(_family(f), 0)
+        # Up to 1080p, "plays everywhere" beats "smoother": H.264 goes in a normal .mp4 that WhatsApp, phones and
+        # TVs all open, while VP9 + Opus can only be saved as .mkv. Many Shorts offer H.264 at 30 fps but VP9 at
+        # 60 fps, so without this the 60 fps VP9 copy won and the file came out as .mkv.
+        compatible = 1 if _family(f) == "avc" else 0
     else:
         codec = {"vp9": 4, "av1": 3, "hevc": 2, "avc": 1}.get(_family(f), 0)
+        compatible = 0
     # A single file that already contains the sound (e.g. X/Twitter "http-..." files) is the most reliable
     # choice and needs no merging. Unknown audio info counts as "has sound".
     combined = 1 if _ac(f) != "none" else 0
     bitrate = _num(f.get("tbr")) or _num(f.get("vbr"))
-    return (1 if sdr else 0, smooth, combined, codec, bitrate)
+    return (1 if sdr else 0, compatible, smooth, combined, codec, bitrate)
 
 
 def _pick_audio(audios, video):
@@ -602,7 +607,8 @@ def plan_qualities(data: dict) -> list:
 # ------------------------------------------------------------------ command building
 
 # Used only when we could not plan the streams ourselves (playlists, or the preview failed).
-FALLBACK_SORT = "res,fps,+hdr,vcodec:h264,acodec:aac"
+# (H.264 before fps: same reason as in _video_rank - an .mp4 that plays everywhere beats 60 fps VP9 in an .mkv)
+FALLBACK_SORT = "res,vcodec:h264,fps,+hdr,acodec:aac"
 
 
 def build_args(url, folder, name="", quality="Best available", playlist=False,
