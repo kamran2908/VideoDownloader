@@ -56,7 +56,8 @@ NOTICE_TEXT = (
     "You are responsible for how you use this app."
 )
 
-PREVIEW_SIZE = (272, 153)
+PREVIEW_W = 360               # starting width of the preview; it grows to fill the form (see _on_preview_width)
+PREVIEW_MAX_H = 300           # tall (portrait) videos stop growing here and are centred instead
 THUMB_SIZE = (128, 72)
 M = 20                      # outer margin. The whole layout sits on an 8 px grid.
 
@@ -163,6 +164,28 @@ def stripes(size, a, b, step=10):
             if ((x + y) // step) % 2:
                 px[x, y] = b
     return img
+
+
+def fit_thumb(pil, size=THUMB_SIZE):
+    """Centre-crop a picture to the small card thumbnail shape (2x for sharpness)."""
+    return ImageOps.fit(pil.convert("RGB"), (size[0] * 2, size[1] * 2))
+
+
+def autowrap(card, labels):
+    """Wrap each label's text to the card's width minus the room its neighbours need: `labels` is a list of
+    (label, room_taken). It listens to the CARD's width (which never depends on the text), so it cannot loop."""
+    def on_size(e):
+        try:
+            scale = card._get_widget_scaling()
+        except Exception:
+            scale = 1.0
+        full = int(e.width / scale)
+        for lab, taken in labels:
+            w = max(full - taken, 120)
+            if abs(w - getattr(lab, "_wrap_now", 0)) >= 8:
+                lab._wrap_now = w
+                lab.configure(wraplength=w)
+    card.bind("<Configure>", on_size, add="+")
 
 
 def placeholder_ctk(size):
@@ -561,7 +584,7 @@ class App(ctk.CTk):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(2, weight=1)
 
-        # ---- header: logo tile, big title, theme switch, and a four-colour rule
+        # ---- header: logo tile, big title, theme switch, and (no colour bar)
         head = ctk.CTkFrame(self, fg_color=PAPER, corner_radius=0)
         head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=M, pady=(M - 4, 0))
         head.grid_columnconfigure(1, weight=1)
@@ -580,12 +603,6 @@ class App(ctk.CTk):
             fg_color=INK, selected_color=YELLOW, selected_hover_color=YELLOW_HOVER, unselected_color=TAPE,
             unselected_hover_color=TAPE_HOVER, text_color=BLACK, font=font(11, "bold", "mono"),
         ).grid(row=0, column=2, rowspan=2, sticky="e")
-        rule = ctk.CTkFrame(head, fg_color=INK, corner_radius=0, width=1, height=16)
-        rule.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(14, 0))
-        for i, colour in enumerate((YELLOW, PINK, BLUE, MINT)):
-            rule.grid_columnconfigure(i, weight=1)
-            ctk.CTkFrame(rule, fg_color=colour, corner_radius=0, width=1, height=10).grid(
-                row=0, column=i, sticky="ew", padx=(3, 3 if i == 3 else 0), pady=3)
 
         # ---- update banner (hidden until a newer version is found): a mint slab
         self.banner, bcard = hard_box(self, bg=PAPER, fg=MINT)
@@ -643,12 +660,17 @@ class App(ctk.CTk):
         button(ur, "PASTE", self.paste, "yellow", width=88, height=44).grid(row=0, column=1, padx=(8, 0))
 
         pf = ctk.CTkFrame(form, fg_color=INK, corner_radius=0)
-        pf.grid(row=next(rows), column=0, padx=12, pady=(12, 6), sticky="w")
-        self.preview_label = ctk.CTkLabel(pf, text="PREVIEW", compound="center", width=PREVIEW_SIZE[0],
-                                          height=PREVIEW_SIZE[1], corner_radius=0, text_color=INK,
-                                          font=font(12, "bold", "mono"), image=placeholder_ctk(PREVIEW_SIZE))
+        pf.grid(row=next(rows), column=0, padx=12, pady=(12, 6), sticky="ew")
+        pf.grid_columnconfigure(0, weight=1)
+        self.preview_w = PREVIEW_W
+        self._preview_pil, self._preview_text = None, "PREVIEW"
+        _ph = (PREVIEW_W, round(PREVIEW_W * 9 / 16))
+        self.preview_label = ctk.CTkLabel(pf, text="PREVIEW", compound="center", width=_ph[0],
+                                          height=_ph[1], corner_radius=0, text_color=INK,
+                                          font=font(12, "bold", "mono"), image=placeholder_ctk(_ph))
         self.preview_label.grid(padx=3, pady=3)
-        self.preview_title = ctk.CTkLabel(form, text="", wraplength=360, justify="left", anchor="w",
+        pf.bind("<Configure>", self._on_preview_width)
+        self.preview_title = ctk.CTkLabel(form, text="", wraplength=390, justify="left", anchor="w",
                                           font=font(14, "bold"), text_color=INK, fg_color=SURFACE, height=36)
         self.preview_title.grid(row=next(rows), column=0, sticky="ew", padx=12)
         self.preview_meta = ctk.CTkLabel(form, text="", anchor="w", font=font(11, "normal", "mono"),
@@ -1130,9 +1152,35 @@ class App(ctk.CTk):
         self._refresh_gif_presets()
         self._update_gif_hint()
 
+    def _preview_size(self, pil):
+        """Fill the width; the height follows the picture's own shape (tall pictures are capped and centred)."""
+        w = self.preview_w
+        if pil is None:
+            return w, round(w * 9 / 16)
+        iw, ih = pil.size
+        h = round(w * ih / iw)
+        if h > PREVIEW_MAX_H:
+            h = PREVIEW_MAX_H
+            w = max(round(h * iw / ih), 1)
+        return w, max(h, 1)
+
     def _show_preview_image(self, pil, text=""):
-        self._preview_ctk = self._ctk_image(pil, PREVIEW_SIZE) if pil is not None else placeholder_ctk(PREVIEW_SIZE)
-        self.preview_label.configure(image=self._preview_ctk, text="" if pil is not None else (text or "PREVIEW").upper())
+        self._preview_pil, self._preview_text = pil, text
+        size = self._preview_size(pil)
+        self._preview_ctk = self._ctk_image(pil, size) if pil is not None else placeholder_ctk(size)
+        self.preview_label.configure(image=self._preview_ctk, width=size[0], height=size[1],
+                                     text="" if pil is not None else (text or "PREVIEW").upper())
+
+    def _on_preview_width(self, event):
+        """The form's width is fixed, but screens scale differently: measure it once and fit the preview to it."""
+        try:
+            scale = self.preview_label._get_widget_scaling()
+        except Exception:
+            scale = 1.0
+        w = int(event.width / scale) - 6
+        if w >= 200 and abs(w - self.preview_w) >= 3:
+            self.preview_w = w
+            self._show_preview_image(self._preview_pil, self._preview_text)
 
     def _start_preview(self, url):
         self._debounce = None
@@ -1155,8 +1203,8 @@ class App(ctk.CTk):
                 data = core.fetch_thumbnail(info.get("thumbnail", ""))
                 if data:
                     try:
-                        pil = ImageOps.fit(Image.open(io.BytesIO(data)).convert("RGB"),
-                                           (PREVIEW_SIZE[0] * 2, PREVIEW_SIZE[1] * 2))
+                        pil = Image.open(io.BytesIO(data)).convert("RGB")
+                        pil.thumbnail((960, 960))          # keep the picture's own shape; the preview fits it
                     except Exception:
                         pil = None
             self.msgs.put(("preview", token, url, info, pil))
@@ -1299,38 +1347,41 @@ class App(ctk.CTk):
         self._update_summary()
 
     def _build_card(self, item):
-        outer, card = hard_box(self.queue_frame, bg=SURFACE, fg=CARD, shadow=5)
+        outer, card = hard_box(self.queue_frame, bg=SURFACE, fg=CARD, shadow=4, width=1, height=1)
         card.grid_columnconfigure(2, weight=1)
-        card.grid_rowconfigure(4, weight=1)                                         # spacer row soaks up extra height
-        accent = ctk.CTkFrame(card, fg_color=LILAC, corner_radius=0, width=14)      # colour = state
-        accent.grid(row=0, column=0, rowspan=5, sticky="ns", padx=(3, 0), pady=3)
-        thumb = self._ctk_image(item.thumb, THUMB_SIZE) if item.thumb else placeholder_ctk(THUMB_SIZE)
+        accent = ctk.CTkFrame(card, fg_color=LILAC, corner_radius=0, width=10, height=1)   # (height=1: an empty frame defaults to 200 px tall)      # colour = state
+        accent.grid(row=0, column=0, rowspan=3, sticky="ns", padx=(3, 0), pady=3)
+        thumb = self._ctk_image(fit_thumb(item.thumb), THUMB_SIZE) if item.thumb else placeholder_ctk(THUMB_SIZE)
         frame = ctk.CTkFrame(card, fg_color=INK, corner_radius=0)
-        frame.grid(row=0, column=1, rowspan=5, padx=14, pady=14, sticky="n")
+        frame.grid(row=0, column=1, rowspan=3, padx=10, pady=8, sticky="n")
         img = ctk.CTkLabel(frame, text="", image=thumb, width=THUMB_SIZE[0], height=THUMB_SIZE[1], corner_radius=0)
         img.grid(padx=3, pady=3)
-        title = ctk.CTkLabel(card, text=shorten(item.title, 90), anchor="w", justify="left", wraplength=330,
-                             font=font(14, "bold"), text_color=INK, fg_color=CARD)
-        title.grid(row=0, column=2, sticky="ew", pady=(14, 0))
-        chip = ctk.CTkFrame(card, fg_color=LILAC, corner_radius=0, border_width=2, border_color=INK)
-        chip.grid(row=1, column=2, sticky="w", pady=(8, 0))
-        chip_label = ctk.CTkLabel(chip, text="QUEUED", width=116, height=22, corner_radius=0,
+        title = ctk.CTkLabel(card, text=shorten(item.title, 80), anchor="w", justify="left", wraplength=160,
+                             font=font(13, "bold"), text_color=INK, fg_color=CARD)
+        title.grid(row=0, column=2, sticky="ew", pady=(8, 0), padx=(0, 6))
+        info = ctk.CTkFrame(card, fg_color=CARD, corner_radius=0)                  # chip and status share one line
+        info.grid(row=1, column=2, sticky="ew", pady=(4, 0))
+        info.grid_columnconfigure(1, weight=1)
+        chip = ctk.CTkFrame(info, fg_color=LILAC, corner_radius=0, border_width=2, border_color=INK)
+        chip.grid(row=0, column=0, sticky="w")
+        chip_label = ctk.CTkLabel(chip, text="QUEUED", width=96, height=18, corner_radius=0,
                                   font=font(10, "bold", "mono"), text_color=BLACK, fg_color=LILAC)
-        chip_label.grid(padx=2, pady=2)
-        status = ctk.CTkLabel(card, text="", anchor="w", justify="left", wraplength=330,
+        chip_label.grid(padx=2, pady=1)
+        status = ctk.CTkLabel(info, text="", anchor="w", justify="left", wraplength=120,
                               font=font(11, "normal", "mono"), text_color=INK, fg_color=CARD)
-        status.grid(row=2, column=2, sticky="ew", pady=(6, 0))
-        bar = StripedBar(card, height=20)
-        bar.grid(row=3, column=2, sticky="ew", pady=(10, 14))
+        status.grid(row=0, column=1, sticky="ew", padx=(10, 0))
+        bar = StripedBar(card, height=14)
+        bar.grid(row=2, column=2, sticky="ew", pady=(6, 8))
         btns = ctk.CTkFrame(card, fg_color=CARD, corner_radius=0)
-        btns.grid(row=0, column=3, rowspan=5, padx=14, pady=14, sticky="n")
-        a = button(btns, "CANCEL", lambda i=item: self._action_a(i), "ghost", width=124)
-        b = button(btns, "REMOVE", lambda i=item: self._remove(i), "ghost", width=124)
-        c = button(btns, "COPY ERROR", lambda i=item: self._copy_error(i), "ghost", width=124)
-        a.grid(row=0, column=0, pady=(0, 8))
+        btns.grid(row=0, column=3, rowspan=3, padx=10, pady=8, sticky="n")
+        a = button(btns, "CANCEL", lambda i=item: self._action_a(i), "ghost", width=112, height=28)
+        b = button(btns, "REMOVE", lambda i=item: self._remove(i), "ghost", width=112, height=28)
+        c = button(btns, "COPY ERROR", lambda i=item: self._copy_error(i), "ghost", width=112, height=28)
+        a.grid(row=0, column=0, pady=(0, 4))
+        autowrap(card, [(title, 330), (status, 450)])       # room taken by accent + thumbnail + buttons (+ chip)
         item.w = dict(card=outer, img=img, thumb=thumb, title=title, status=status, chip=chip,
                       chip_label=chip_label, bar=bar, a=a, b=b, c=c, accent=accent)
-        outer.grid(row=len(self.items), column=0, sticky="ew", padx=6, pady=(4, 10))
+        outer.grid(row=len(self.items), column=0, sticky="ew", padx=6, pady=(3, 6))
         slide_in(outer, start=56, ms=230, end_pad=6, pad_right=6)               # the new card slides in
         self._refresh_item(item)
 
@@ -1339,7 +1390,7 @@ class App(ctk.CTk):
         if not w:
             return
         st = item.status
-        w["title"].configure(text=shorten(item.title, 90))
+        w["title"].configure(text=shorten(item.title, 80))
         fill, ink, bar_fill, bar_stripe = CHIP.get(st, CHIP["Queued"])
         w["chip"].configure(fg_color=fill)
         w["chip_label"].configure(text=st.upper(), fg_color=fill, text_color=ink)
@@ -1355,12 +1406,12 @@ class App(ctk.CTk):
         elif st == "Done":
             w["a"].configure(text="SHOW FILE")
             style_button(w["a"], "mint")
-            w["b"].grid(row=1, column=0, pady=(0, 8))
+            w["b"].grid(row=1, column=0, pady=(0, 4))
             w["c"].grid_remove()
         else:
             w["a"].configure(text="RETRY")
             style_button(w["a"], "primary")
-            w["b"].grid(row=1, column=0, pady=(0, 8))
+            w["b"].grid(row=1, column=0, pady=(0, 4))
             if st == "Failed":
                 w["c"].grid(row=2, column=0)
             else:
@@ -1536,11 +1587,14 @@ class App(ctk.CTk):
                 item.title = Path(item.files[-1]).stem
             now = datetime.now().strftime("%Y-%m-%d %H:%M")
             for f in (item.files or []):
-                core.add_history({
+                entry = {
                     "title": item.title if len(item.files) == 1 else Path(f).stem,
                     "file": f, "url": item.url, "quality": item.history_label or item.opts["quality"],
                     "platform": item.platform, "date": now,
-                })
+                }
+                if item.thumb is not None and len(item.files) == 1:
+                    entry["thumb"] = self._save_history_thumb(item.thumb, f)
+                core.add_history(entry)
             self.msgs.put(("history",))
         self.msgs.put(("refresh", item.id))
         self.msgs.put(("summary",))
@@ -1560,24 +1614,87 @@ class App(ctk.CTk):
                          font=font(12, "bold", "mono"), text_color=MUTED, justify="center", fg_color=SURFACE).grid(
                 row=0, column=0, pady=60)
             return
+        self._hist_labels = {}
+        missing = []
         for r, e in enumerate(entries[:100]):
-            exists = Path(e.get("file", "")).exists()
-            outer, row = hard_box(self.hist_frame, bg=SURFACE, fg=CARD, shadow=5)
-            outer.grid(row=r, column=0, sticky="ew", padx=6, pady=(4, 10))
-            row.grid_columnconfigure(1, weight=1)
-            ctk.CTkFrame(row, fg_color=MINT if exists else CORAL, corner_radius=0, width=14).grid(
-                row=0, column=0, rowspan=2, sticky="ns", padx=(3, 0), pady=3)
-            ctk.CTkLabel(row, text=shorten(e.get("title", ""), 90), anchor="w", justify="left", wraplength=380,
-                         font=font(14, "bold"), text_color=INK, fg_color=CARD).grid(
-                row=0, column=1, sticky="ew", padx=16, pady=(14, 0))
+            f = e.get("file", "")
+            exists = bool(f) and Path(f).exists()
+            outer, row = hard_box(self.hist_frame, bg=SURFACE, fg=CARD, shadow=4, width=1, height=1)
+            outer.grid(row=r, column=0, sticky="ew", padx=6, pady=(3, 6))
+            row.grid_columnconfigure(2, weight=1)
+            ctk.CTkFrame(row, fg_color=MINT if exists else CORAL, corner_radius=0, width=10, height=1).grid(
+                row=0, column=0, sticky="ns", padx=(3, 0), pady=3)
+            tpath = e.get("thumb", "")
+            timg = self._load_hist_thumb(tpath) if tpath else None
+            tf = ctk.CTkFrame(row, fg_color=INK, corner_radius=0)
+            tf.grid(row=0, column=1, padx=10, pady=8)
+            tl = ctk.CTkLabel(tf, text="", image=timg or placeholder_ctk(THUMB_SIZE), width=THUMB_SIZE[0],
+                              height=THUMB_SIZE[1], corner_radius=0)
+            tl.grid(padx=3, pady=3)
+            if not timg and exists:
+                self._hist_labels[f] = tl
+                missing.append(f)
+            txt = ctk.CTkFrame(row, fg_color=CARD, corner_radius=0)
+            txt.grid(row=0, column=2, sticky="ew")
+            txt.grid_columnconfigure(0, weight=1)
+            htitle = ctk.CTkLabel(txt, text=shorten(e.get("title", ""), 80), anchor="w", justify="left", wraplength=160,
+                                  font=font(13, "bold"), text_color=INK, fg_color=CARD)
+            htitle.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+            autowrap(row, [(htitle, 320)])
             meta = "  /  ".join(x for x in (e.get("date", ""), e.get("platform", ""), e.get("quality", "")) if x)
             if not exists:
                 meta += "   [FILE MOVED OR DELETED]"
-            ctk.CTkLabel(row, text=meta.upper(), anchor="w", font=font(10, "normal", "mono"), text_color=MUTED,
-                         fg_color=CARD).grid(row=1, column=1, sticky="ew", padx=16, pady=(4, 14))
-            show = button(row, "SHOW FILE", (lambda p=e.get("file", ""): reveal_file(p)),
-                          "mint" if exists else "ghost", width=124, state="normal" if exists else "disabled")
-            show.grid(row=0, column=2, rowspan=2, padx=16)
+            ctk.CTkLabel(txt, text=meta.upper(), anchor="w", font=font(10, "normal", "mono"), text_color=MUTED,
+                         fg_color=CARD).grid(row=1, column=0, sticky="ew", pady=(3, 0))
+            show = button(row, "SHOW FILE", (lambda p=f: reveal_file(p)),
+                          "mint" if exists else "ghost", width=112, height=30, state="normal" if exists else "disabled")
+            show.grid(row=0, column=3, padx=12)
+        if missing:
+            self._make_missing_thumbs(missing)
+
+    def _load_hist_thumb(self, path):
+        """A saved history thumbnail as a CTkImage (None if the file is gone)."""
+        cache = self.__dict__.setdefault("_hist_cache", {})
+        if path in cache:
+            return cache[path]
+        try:
+            with Image.open(path) as im:
+                img = self._ctk_image(im.convert("RGB"), THUMB_SIZE)
+        except Exception:
+            return None
+        cache[path] = img
+        return img
+
+    def _make_missing_thumbs(self, files):
+        """Older history entries have no picture: cut one frame out of each saved video in the background."""
+        if getattr(self, "_thumb_busy", False):
+            return
+        failed = self.__dict__.setdefault("_thumb_failed", set())
+        todo = [f for f in files if f not in failed]
+        if not todo:
+            return
+        self._thumb_busy = True
+
+        def work():
+            for f in todo:
+                dest = core.make_video_thumb(f)
+                if dest:
+                    core.set_history_thumb(f, dest)
+                    self.msgs.put(("histthumb", f, dest))
+                else:
+                    failed.add(f)
+            self._thumb_busy = False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _save_history_thumb(self, pil, file):
+        """Keep a small picture of a finished download so History can show it."""
+        try:
+            dest = core.thumb_path_for(file)
+            fit_thumb(pil, (256, 144)).resize((256, 144)).save(dest, "JPEG", quality=85)
+            return str(dest)
+        except Exception:
+            return ""
 
     def clear_history(self):
         if core.load_history() and messagebox.askyesno(
@@ -1697,6 +1814,14 @@ class App(ctk.CTk):
                 elif kind == "history":
                     if self.tabs.get() == "History":
                         self.refresh_history()
+                elif kind == "histthumb":
+                    lab = getattr(self, "_hist_labels", {}).get(rest[0])
+                    img = self._load_hist_thumb(rest[1])
+                    if lab is not None and img is not None:
+                        try:
+                            lab.configure(image=img)
+                        except tk.TclError:
+                            pass                      # the row was rebuilt in the meantime
                 elif kind == "preview":
                     self._apply_preview(*rest)
                 elif kind == "update_found":

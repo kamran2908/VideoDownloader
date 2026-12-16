@@ -173,6 +173,57 @@ def add_history(entry: dict) -> None:
 def clear_history() -> None:
     with _history_lock:
         _write_history([])
+    try:                                   # the saved thumbnails go with it
+        for f in thumbs_dir().glob("*.jpg"):
+            f.unlink()
+    except OSError:
+        pass
+
+
+def thumbs_dir() -> Path:
+    d = data_dir() / "thumbs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def thumb_path_for(file) -> Path:
+    """Where the small picture for one saved file lives (named after the file's path)."""
+    import hashlib
+    return thumbs_dir() / (hashlib.md5(str(file).encode("utf-8", "replace")).hexdigest() + ".jpg")
+
+
+def set_history_thumb(file: str, thumb: str) -> None:
+    with _history_lock:
+        entries = load_history()
+        for e in entries:
+            if e.get("file") == file:
+                e["thumb"] = thumb
+        _write_history(entries)
+
+
+_AUDIO_EXT = {".mp3", ".m4a", ".aac", ".opus", ".ogg", ".wav", ".flac"}
+
+
+def make_video_thumb(file: str):
+    """Cut one frame out of a saved video/GIF as a small JPEG. Returns its path, or None."""
+    src = Path(file)
+    if src.suffix.lower() in _AUDIO_EXT or not src.exists():
+        return None
+    ff = ffmpeg_exe()
+    if not ff:
+        return None
+    dest = thumb_path_for(file)
+    for start in ("1", "0"):                # a clip shorter than 1 s has no frame at 1 s: retry at the start
+        try:
+            subprocess.run([ff, "-hide_banner", "-loglevel", "error", "-ss", start, "-i", str(src), "-frames:v", "1",
+                            "-vf", "scale=256:144:force_original_aspect_ratio=increase,crop=256:144",
+                            "-y", str(dest)], capture_output=True, timeout=30, creationflags=NO_WINDOW,
+                           stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if dest.exists() and dest.stat().st_size > 0:
+            return str(dest)
+    return None
 
 
 # ------------------------------------------------------------------ helpers
