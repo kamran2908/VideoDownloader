@@ -65,7 +65,7 @@ M = 16                      # outer margin. The whole layout sits on an 8 px gri
 # DESIGN SYSTEM  "neo-brutalism"
 #   LOOK    thick 3 px ink outlines, no shadows, square corners, flat saturated colour.
 #           One cream "paper", one ink. Colour is used as meaning AND as personality:
-#             yellow = selected / highlight     pink  = the main action      blue  = working / progress
+#             yellow = selected / highlight     orange = the main action      blue  = working / progress
 #             mint   = success / ready          coral = failed / stop        lilac = waiting
 #   TYPE    display = titles   mono = labels, data, status   body = sentences
 #   MOTION  short (<= 200 ms), ease-out, always meaningful: buttons change colour on hover,
@@ -81,8 +81,8 @@ INK = ("#111111", "#FFF6E0")             # text, outlines, shadows
 MUTED = ("#6B6657", "#B2ABC4")           # secondary text
 YELLOW = ("#FFD93D", "#FFD93D")
 YELLOW_HOVER = ("#FFC800", "#FFE57A")
-PINK = ("#FF6B9E", "#FF6B9E")
-PINK_HOVER = ("#FF4D8D", "#FF8FB6")
+ACCENT = ("#FF9F1C", "#FF9F1C")                # the main-action colour (was pink)
+ACCENT_HOVER = ("#F28A00", "#FFB84D")
 BLUE = ("#6CB4FF", "#6CB4FF")
 BLUE_DARK = ("#3F8EE6", "#3F8EE6")
 MINT = ("#4DE3A0", "#4DE3A0")
@@ -207,7 +207,7 @@ def hard_box(parent, bg=PAPER, fg=SURFACE, shadow=6, border=3, **kw):
 
 _BUTTON_LOOKS = {                         # kind -> (fill, hover, text)
     "ghost": (SURFACE, MENU_HOVER, INK),
-    "primary": (PINK, PINK_HOVER, BLACK),
+    "primary": (ACCENT, ACCENT_HOVER, BLACK),
     "yellow": (YELLOW, YELLOW_HOVER, BLACK),
     "mint": (MINT, ("#37D08C", "#7CF0BE"), BLACK),
     "ink": (INK, MUTED, PAPER),
@@ -262,12 +262,25 @@ def option_menu(parent, variable, values, command=None):
     return wrap, menu
 
 
-def square_scrollbar(frame):
-    """CustomTkinter draws pill-shaped scrollbars; make them square and a little slimmer."""
+def square_scrollbar(frame, width=7):
+    """CustomTkinter draws a 16 px pill-shaped scrollbar and ignores later width changes on some versions.
+    So swap it for a thin, square one made at the right size and wire it up to the same scrolling area."""
     try:
-        frame._scrollbar.configure(corner_radius=0, width=14, button_color=THUMB, button_hover_color=INK)
+        old = frame._scrollbar
+        cell = old.grid_info()
+        new = ctk.CTkScrollbar(frame._parent_frame, orientation="vertical", width=width, corner_radius=0,
+                               border_spacing=2, fg_color="transparent", button_color=THUMB,
+                               button_hover_color=INK, command=frame._parent_canvas.yview)
+        old.destroy()
+        new.grid(row=cell["row"], column=cell["column"], sticky="nsew")
+        frame._parent_canvas.configure(yscrollcommand=new.set)
+        frame._scrollbar = new
     except Exception:
-        pass
+        try:
+            frame._scrollbar.configure(corner_radius=0, width=width, border_spacing=2, button_color=THUMB,
+                                       button_hover_color=INK)
+        except Exception:
+            pass
     return frame
 
 
@@ -370,7 +383,7 @@ class BrutalTabs:
     def label(self, name, text):
         self.buttons[name].configure(text=text.upper())
 
-    def flash(self, name, colour=PINK):
+    def flash(self, name, colour=ACCENT):
         b = self.buttons[name]
         b.configure(fg_color=colour)
         b.after(260, self._style)
@@ -566,7 +579,7 @@ class App(ctk.CTk):
         self.banner_sub = ctk.CTkLabel(bcard, text="", anchor="w", font=font(12), text_color=BLACK, fg_color=MINT)
         self.banner_sub.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 12))
         self.banner_bar = StripedBar(bcard, height=20)
-        self.banner_bar.set_look(PINK, ("#E5457E", "#E5457E"), True)
+        self.banner_bar.set_look(ACCENT, ("#D98200", "#D98200"), True)
         bb = ctk.CTkFrame(bcard, fg_color=MINT, corner_radius=0)
         bb.grid(row=0, column=1, rowspan=2, padx=14)
         self.banner_now = button(bb, "UPDATE NOW", self.start_update, "ink", width=130)
@@ -632,7 +645,7 @@ class App(ctk.CTk):
         self.preview_meta.grid_remove()
 
         # 02 FORMAT
-        section("02", "FORMAT", PINK)
+        section("02", "FORMAT", ACCENT)
         mode_row = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
         mode_row.grid(row=next(rows), column=0, sticky="ew", padx=12)
         mode_row.grid_columnconfigure(0, weight=1)
@@ -755,8 +768,10 @@ class App(ctk.CTk):
                      text_color=MUTED, fg_color=PAPER).grid(row=0, column=1, padx=16, sticky="w")
         ctk.CTkLabel(foot, textvariable=self.engine_var, font=font(10, "normal", "mono"), text_color=MUTED,
                      fg_color=PAPER).grid(row=0, column=2, padx=12, sticky="e")
-        self.update_btn = button(foot, "UPDATE DOWNLOADER", self.manual_update, "ghost", width=190, height=28)
-        self.update_btn.grid(row=0, column=3)
+        self.check_btn = button(foot, "CHECK FOR UPDATES", self.check_updates_now, "ghost", width=168, height=28)
+        self.check_btn.grid(row=0, column=3, padx=(0, 8))
+        self.update_btn = button(foot, "UPDATE DOWNLOADER", self.manual_update, "ghost", width=168, height=28)
+        self.update_btn.grid(row=0, column=4)
         self.status_var.trace_add("write", self._recolor_status)
         self._recolor_status()
 
@@ -870,7 +885,7 @@ class App(ctk.CTk):
 
         def toggle():
             on = agree.get()
-            cont.configure(state="normal" if on else "disabled", fg_color=PINK if on else TAPE)
+            cont.configure(state="normal" if on else "disabled", fg_color=ACCENT if on else TAPE)
 
         ctk.CTkCheckBox(inner, text="I UNDERSTAND AND AGREE", variable=agree, command=toggle, corner_radius=0,
                         border_width=3, border_color=INK, fg_color=YELLOW, hover_color=YELLOW_HOVER,
@@ -1735,6 +1750,19 @@ class App(ctk.CTk):
         self.engine_ready.set()
         self.msgs.put(("engine", version, note))
 
+    def check_updates_now(self):
+        """The CHECK FOR UPDATES button: ask GitHub whether a newer version of this app exists and say what we found."""
+        if self.update_busy:
+            messagebox.showinfo("Updating", "The app is already updating. Please wait a moment.")
+            return
+        self.check_btn.configure(state="disabled", text="CHECKING...")
+
+        def work():
+            info, problem = core.check_for_update_detail()
+            self.msgs.put(("update_checked", info, problem))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def manual_update(self):
         if self.runner_active:
             messagebox.showinfo("Busy", "Please wait until the downloads finish, then update.")
@@ -1780,6 +1808,22 @@ class App(ctk.CTk):
                     self._apply_preview(*rest)
                 elif kind == "update_found":
                     self._show_banner(rest[0])
+                elif kind == "update_checked":
+                    info, problem = rest
+                    self.check_btn.configure(state="normal", text="CHECK FOR UPDATES")
+                    if info:
+                        self._show_banner(info)
+                        messagebox.showinfo("Update available",
+                                            f"Version {info['version']} is available (you have {core.APP_VERSION}).\n\n"
+                                            "Press UPDATE NOW in the bar at the top.")
+                    elif problem:
+                        messagebox.showwarning("Check for updates", problem)
+                    else:
+                        messagebox.showinfo(
+                            "Check for updates",
+                            f"You have the latest version (App {core.APP_VERSION}).\n\n"
+                            "The downloader engine (yt-dlp) refreshes itself every time the app starts. "
+                            "Press UPDATE DOWNLOADER to refresh it right now.")
                 elif kind == "update_progress":
                     done, total = rest
                     pct = (done / total) if total else 0

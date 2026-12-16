@@ -59,14 +59,14 @@ What it needs from you:
 ## The look (neo-brutalism) and the motion
 
 The whole design lives at the top of `app/video_downloader.py`, in the block "DESIGN SYSTEM". To restyle the app, change it there:
-- **Colours** (`PAPER`, `SURFACE`, `INK`, `YELLOW`, `PINK`, `BLUE`, `MINT`, `CORAL`, `LILAC` ...): each is a `(light, dark)` pair, so both themes follow automatically.
-  Colour carries meaning: yellow = selected, pink = main action, blue = working, mint = done / ready, coral = failed, lilac = waiting.
+- **Colours** (`PAPER`, `SURFACE`, `INK`, `YELLOW`, `ACCENT`, `BLUE`, `MINT`, `CORAL`, `LILAC` ...): each is a `(light, dark)` pair, so both themes follow automatically.
+  Colour carries meaning: yellow = selected, orange = main action, blue = working, mint = done / ready, coral = failed, lilac = waiting.
 - **Type:** three roles. `display` (Segoe UI Black) for titles, `mono` (Consolas) for labels, data and status, `body` (Segoe UI) for sentences. Use `font(size, weight, kind)`.
-- **Building blocks:** `hard_box` (panel with a 3 px outline and a hard offset shadow), `hard_button`, `button`, `entry`, `option_menu`, `BrutalTabs`,
+- **Building blocks:** `hard_box` (flat panel with a 3 px outline), `hard_button`, `button`, `entry`, `option_menu`, `BrutalTabs`,
   `StripedBar` (progress bar). Everything is square (radius 0) and spacing follows an 8 px grid.
 - **Motion** (all short, ease-out, and always meaningful):
-  - `tween()` and `slide_in()` are the two helpers. `hard_button` lifts toward its shadow on hover and sinks into it on press.
-  - New queue cards, tab content and the update banner slide in. The queue tab flashes pink when something is added.
+  - `tween()` and `slide_in()` are the two helpers. buttons change colour on hover (`hard_button` is now a flat button).
+  - New queue cards, tab content and the update banner slide in. The queue tab flashes orange when something is added.
   - `StripedBar` eases toward its value and its stripes move while a download runs. The active status chip pulses.
   - `App._tick()` is a single 25 fps loop that drives everything that moves continuously (stripes, pulse, "looking up . . ." dots, the empty-state arrow). It stops when the window closes.
 - Rules kept on purpose: no gradients, no blur, no rounded corners, no animation without a reason.

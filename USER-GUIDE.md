@@ -59,11 +59,12 @@ Every finished download is listed here with its date. Press **Show file** to fin
 When a new version is out, a blue bar appears at the top: **Version X is available**.
 Press **Update now**. The app downloads the update, installs it by itself, and opens again. Your settings and history are kept.
 Wait until your downloads finish first. **Later** hides the bar until you next open the app.
+To look for a new version yourself, press **Check for updates** at the bottom. It tells you if you already have the latest one.
 
 ## Colours and movement
-The colours mean something: **yellow** is what you've selected, **pink** is the main action, **blue** means working, **mint** means done or ready,
+The colours mean something: **yellow** is what you've selected, **orange** is the main action, **blue** means working, **mint** means done or ready,
 **coral** means failed, and **lilac** means waiting. The stripes in a progress bar move while a download runs, new items slide into the queue,
-and buttons lift when you point at them and press in when you click.
+and buttons change colour when you point at them.
 
 ## Light and dark theme
 Use the **System / Light / Dark** switch in the top right corner.

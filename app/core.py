@@ -17,6 +17,7 @@ import tempfile
 import time
 from html.parser import HTMLParser
 import threading
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -771,24 +772,32 @@ def _http_get(url, timeout=20, limit=2_000_000) -> bytes:
         return resp.read(limit)
 
 
-def check_for_update():
+def check_for_update_detail():
     """
-    Ask GitHub for the newest release. Returns a dict describing it when it is newer than this app,
-    otherwise None (also None when offline, in a development run, or the repo is private).
+    Ask GitHub for the newest release.
+    Returns (info, problem):
+      info    a dict describing the release when it is newer than this app, otherwise None
+      problem a plain-words reason when the check could not be completed ("" when it worked)
     """
     if not UPDATE_REPO:
-        return None
+        return None, "Update checks are switched off in this copy (it is running from the source code)."
     try:
         data = json.loads(_http_get(UPDATE_API.format(repo=UPDATE_REPO)).decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None, "GitHub has no public release to check yet. (The repository must be public and have a release.)"
+        if e.code in (403, 429):
+            return None, "GitHub is limiting requests right now. Please try again in a few minutes."
+        return None, f"GitHub answered with an error ({e.code}). Please try again later."
     except Exception:
-        return None
+        return None, "Couldn't reach GitHub. Check your internet connection and try again."
     latest, current = parse_version(data.get("tag_name", "")), parse_version(APP_VERSION)
     if not latest or not current or latest <= current:
-        return None
+        return None, ""
     assets = {a.get("name"): a for a in (data.get("assets") or []) if isinstance(a, dict)}
     setup = assets.get(SETUP_NAME)
     if not setup or not setup.get("browser_download_url"):
-        return None
+        return None, f"Version {str(data.get('tag_name', '')).lstrip('vV')} exists but its installer isn't attached yet. Try again later."
     sha = assets.get(SETUP_NAME + ".sha256") or {}
     return {
         "version": str(data.get("tag_name", "")).lstrip("vV"),
@@ -798,7 +807,12 @@ def check_for_update():
         "digest": setup.get("digest") or "",
         "notes": str(data.get("body") or "")[:600],
         "page": data.get("html_url") or "",
-    }
+    }, ""
+
+
+def check_for_update():
+    """The quiet version used at start-up: the release dict if there is a newer one, otherwise None."""
+    return check_for_update_detail()[0]
 
 
 def download_update(info, on_progress=None, should_cancel=None) -> str:
