@@ -292,7 +292,7 @@ def error_kind(raw: str) -> str:
 
 
 # Options the app uses itself; they are not yt-dlp settings and must never reach build_args()
-_APP_ONLY_OPTS = ("mode", "gif_width", "gif_fps", "gif_start", "gif_end", "gif_original")
+_APP_ONLY_OPTS = ("mode", "gif_width", "gif_fps", "gif_start", "gif_end", "gif_original", "mp4")
 
 # Errors where trying a different way to download can help. The rest (login, private, removed...) can't be fixed by retrying.
 RETRYABLE_KINDS = {"403", "format", "ffmpeg", "other"}
@@ -396,9 +396,10 @@ def fetch_info(url: str, browser: str = "") -> dict:
     entries = data.get("entries") or []
     is_playlist = data.get("_type") == "playlist"
     try:
-        plans = [] if is_playlist else plan_qualities(data)
+        plans = [] if is_playlist else plan_qualities(data)                         # MP4 choice
+        plans_best = [] if is_playlist else plan_qualities(data, compat=False)      # MKV choice (highest quality)
     except Exception:
-        plans = []
+        plans, plans_best = [], []
     heights = [(_num(f.get("height")), _num(f.get("width"))) for f in (data.get("formats") or [])
                if isinstance(f, dict) and _has_video(f)]
     top_h, top_w = max(heights) if heights else (_num(data.get("height")), _num(data.get("width")))
@@ -410,6 +411,7 @@ def fetch_info(url: str, browser: str = "") -> dict:
         "is_playlist": is_playlist,
         "count": len(entries),
         "plans": plans,
+        "plans_best": plans_best,
         "seconds": _num(data.get("duration")) or None,
         "width": int(top_w) or None,
         "height": int(top_h) or None,
@@ -488,6 +490,10 @@ def _bucket(f):
     for b in (2160, 1440, 1080, 720, 480, 360, 240, 144):
         if abs(q - b) <= b * 0.08:
             return b
+    if h > w > 0:                         # a tall video such as 608x1080: YouTube calls it by its height (1080p)
+        for b in (2160, 1440, 1080, 720, 480, 360, 240, 144):
+            if abs(h - b) <= b * 0.08:
+                return b
     return int(q)
 
 
@@ -503,7 +509,7 @@ def _size_of(f, duration):
     return None, True
 
 
-def _video_rank(f, bucket):
+def _video_rank(f, bucket, compat=True):
     sdr = f.get("dynamic_range") in (None, "", "SDR")
     smooth = 1 if _num(f.get("fps")) >= 50 else 0
     if bucket <= 1080:
@@ -511,7 +517,7 @@ def _video_rank(f, bucket):
         # Up to 1080p, "plays everywhere" beats "smoother": H.264 goes in a normal .mp4 that WhatsApp, phones and
         # TVs all open, while VP9 + Opus can only be saved as .mkv. Many Shorts offer H.264 at 30 fps but VP9 at
         # 60 fps, so without this the 60 fps VP9 copy won and the file came out as .mkv.
-        compatible = 1 if _family(f) == "avc" else 0
+        compatible = 1 if (compat and _family(f) == "avc") else 0
     else:
         codec = {"vp9": 4, "av1": 3, "hevc": 2, "avc": 1}.get(_family(f), 0)
         compatible = 0
@@ -551,7 +557,7 @@ def format_size(n) -> str:
     return f"~{n / 1024 ** 3:.2f} GB"
 
 
-def plan_qualities(data: dict) -> list:
+def plan_qualities(data: dict, compat: bool = True) -> list:
     """
     Work out which qualities a video offers, the exact streams for each, and the size.
     Returns [] when the site gives no usable format list (the app then falls back to yt-dlp's own choice).
@@ -569,7 +575,7 @@ def plan_qualities(data: dict) -> list:
 
     plans = []
     for bucket in sorted(groups, reverse=True)[:7]:
-        best = max(groups[bucket], key=lambda f: _video_rank(f, bucket))
+        best = max(groups[bucket], key=lambda f: _video_rank(f, bucket, compat))
         need_audio = _ac(best) == "none"
         aud = _pick_audio(audios, best) if need_audio else None
 
@@ -609,15 +615,20 @@ def plan_qualities(data: dict) -> list:
 # Used only when we could not plan the streams ourselves (playlists, or the preview failed).
 # (H.264 before fps: same reason as in _video_rank - an .mp4 that plays everywhere beats 60 fps VP9 in an .mkv)
 FALLBACK_SORT = "res,vcodec:h264,fps,+hdr,acodec:aac"
+# MKV choice: smoothness (60 fps) first, as before
+FALLBACK_SORT_BEST = "res,fps,+hdr,vcodec:h264,acodec:aac"
 
 
 def build_args(url, folder, name="", quality="Best available", playlist=False,
                browser="", ffmpeg_location=None, fmt=None, js_runtime=None,
-               sort=True, simple=False, impersonate=False, gif_height=0, out_file=None):
+               sort=True, simple=False, impersonate=False, gif_height=0, out_file=None, container="auto"):
     """
     Everything after the yt-dlp program name.
       fmt         exact streams chosen by the app (falls back to the usual best if they fail)
       sort        use the app's own ranking for the fallback choice
+      container   "auto": the video's own type - best quality, .mp4 when the streams are H.264/AAC, else .mkv
+                  "mp4":  prefer H.264/AAC so the file is a normal .mp4 (plays everywhere, best for sharing)
+                  "mkv":  best quality, always merged into .mkv
       simple      only single-file formats (the most compatible way; used for retries)
       impersonate pretend to be a normal browser (helps with sites that block downloaders)
       gif_height  when making a GIF: fetch only a small picture-only video of at most this height
@@ -666,9 +677,10 @@ def build_args(url, folder, name="", quality="Best available", playlist=False,
         chosen = f"{fmt}/{fallback}" if fmt else fallback
         args += ["-f", chosen]
         if sort:
-            args += ["-S", FALLBACK_SORT]
-        # mp4 when the streams allow it (H.264/AAC), otherwise mkv (VP9/Opus keep full quality)
-        args += ["--merge-output-format", "mp4/mkv"]
+            args += ["-S", FALLBACK_SORT if container == "mp4" else FALLBACK_SORT_BEST]
+        # auto / mp4: an .mp4 when the streams allow it (H.264/AAC), otherwise .mkv (VP9/Opus keep full quality;
+        # with the MP4 choice the app then converts it afterwards). mkv: always .mkv.
+        args += ["--merge-output-format", "mkv" if container == "mkv" else "mp4/mkv"]
 
     args += _cookie_args(browser)
     args.append(url)
@@ -967,6 +979,40 @@ def build_gif_command(ffmpeg, src, out, start=None, length=None, width=480, fps=
     if length:
         cmd += ["-t", f"{length:.3f}"]
     cmd += ["-vf", vf, "-an", "-loop", "0", str(out)]
+    return cmd
+
+
+# ---- an MP4 that WhatsApp, phones and TVs all open ------------------------------------------------------
+# YouTube often has a video only as VP9 + Opus, which can only be saved as .mkv/.webm. WhatsApp cannot read the
+# picture size inside those files, so it shows them small with black bars. We then re-save the video as H.264 + AAC.
+# The bundled ffmpeg is the free LGPL build: it has no software x264, so we use whatever H.264 encoder it does have
+# (on Windows normally Media Foundation, or the graphics card's encoder).
+
+_H264_ENCODERS = ("libx264", "h264_mf", "h264_nvenc", "h264_qsv", "h264_amf")
+MP4_MAX_SECONDS = 20 * 60            # longer clips are left alone: re-encoding them could take very long
+MP4_MAX_SIDE = 1920                  # ... and so are anything above 1080p (the long side, 1920 px)
+
+
+def h264_encoders(ffmpeg) -> list:
+    """The H.264 encoders this ffmpeg can use, best first."""
+    try:
+        r = subprocess.run([str(ffmpeg), "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=30,
+                           creationflags=NO_WINDOW, stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return []
+    names = set(re.findall(r"^\s*V\S*\s+(\S+)", r.stdout or "", re.M))
+    return [e for e in _H264_ENCODERS if e in names]
+
+
+def build_mp4_command(ffmpeg, src, out, encoder, width=0, height=0, fps=30.0) -> list:
+    cmd = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-progress", "pipe:1", "-nostats",
+           "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
+    if encoder == "libx264":
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+    else:                                  # hardware / Media Foundation encoders want a bitrate
+        kbps = int(min(16000, max(1500, (width or 1080) * (height or 1920) * (fps or 30) * 0.12 / 1000)))
+        cmd += ["-c:v", encoder, "-b:v", f"{kbps}k"]
+    cmd += ["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
     return cmd
 
 
@@ -1344,6 +1390,12 @@ class Job:
             res = self._run_gif(base, url, opts, on_progress, on_status)
         else:
             res = self._download_with_retries(base, url, opts, on_progress, on_status)
+            if (res.ok and not res.cancelled and opts.get("mp4", False)
+                    and not str(opts.get("quality", "")).startswith("Audio")):
+                try:
+                    self._make_mp4(res, on_status)
+                except Exception:
+                    pass                                # never lose a finished download because of the extra step
         if not res.ok and not res.cancelled and res.kind == "unsupported":
             try:                                    # maybe the page simply contains a GIF or a short video
                 media = resolve_gif_link(url, scrape=True)
@@ -1352,6 +1404,68 @@ class Job:
             if media:
                 return self._run_media(media, opts, on_progress, on_status)
         return res
+
+    # ---- .mkv / .webm (VP9 + Opus) -> .mp4 (H.264 + AAC) so WhatsApp and phones can play it properly
+    def _make_mp4(self, res, on_status=None):
+        ffmpeg = ffmpeg_exe()
+        if not ffmpeg or not res.files:
+            return
+        encoders = h264_encoders(ffmpeg)
+        if not encoders:
+            return
+        new_files = []
+        for f in res.files:
+            src = Path(f)
+            if self.cancelled or src.suffix.lower() not in (".mkv", ".webm") or not src.exists():
+                new_files.append(f)
+                continue
+            dur, w, h = self._probe(ffmpeg, src)
+            if not dur or dur > MP4_MAX_SECONDS or (w and h and max(w, h) > MP4_MAX_SIDE):
+                new_files.append(f)
+                continue
+            out = _unique_path(src.with_suffix(".mp4"))
+            done = False
+            for enc in encoders:
+                if self.cancelled:
+                    break
+                if on_status:
+                    on_status("Making an MP4 for WhatsApp...", 0.0)
+                cmd = build_mp4_command(ffmpeg, src, out, enc, w or 0, h or 0)
+                try:
+                    self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                 stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                                 errors="replace", creationflags=NO_WINDOW)
+                    for raw in self.proc.stdout:
+                        line = raw.strip()
+                        if line.startswith(("out_time_us=", "out_time_ms=")) and on_status:
+                            try:
+                                t = int(line.split("=", 1)[1]) / 1_000_000
+                            except ValueError:
+                                continue
+                            on_status("Making an MP4 for WhatsApp...", min(99.0, t / dur * 100))
+                    code = self.proc.wait()
+                except OSError:
+                    code = -1
+                if self.cancelled:
+                    break
+                ok = code == 0 and out.exists() and out.stat().st_size > 0
+                if ok:                                  # the result must be about as long as the original
+                    new_dur = self._probe(ffmpeg, out)[0]
+                    ok = bool(new_dur) and abs(new_dur - dur) <= max(2.0, dur * 0.03)
+                if ok:
+                    done = True
+                    break
+                out.unlink(missing_ok=True)             # this encoder did not work here: try the next one
+            if done:
+                try:
+                    src.unlink()
+                except OSError:
+                    pass
+                new_files.append(str(out))
+            else:
+                out.unlink(missing_ok=True)
+                new_files.append(f)                     # keep the original .mkv: a working file beats none
+        res.files = new_files
 
     # ---- a video from any site (via yt-dlp) -> GIF
     def _run_gif(self, base, url, opts, on_progress, on_status) -> Result:

@@ -497,6 +497,8 @@ class App(ctk.CTk):
         self.playlist_var = ctk.BooleanVar(value=False)
 
         # ---- GIF options
+        ft = settings.get("file_type", "AUTO")
+        self.filetype_var = ctk.StringVar(value=ft if ft in ("AUTO", "MP4", "MKV") else "AUTO")   # file type for videos
         self.mode_var = ctk.StringVar(value="VIDEO")          # "Video" or "GIF"
         self.gif_preset_var = ctk.StringVar()
         self.gif_from_var = ctk.StringVar()
@@ -663,6 +665,20 @@ class App(ctk.CTk):
         caption(self.video_opts, "QUALITY / SIZE").grid(row=0, column=0, sticky="w", pady=(0, 6))
         qwrap, self.quality_menu = option_menu(self.video_opts, self.quality_var, list(self.quality_options))
         qwrap.grid(row=1, column=0, sticky="ew")
+        ftrow = ctk.CTkFrame(self.video_opts, fg_color=SURFACE, corner_radius=0)
+        ftrow.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        ftrow.grid_columnconfigure(0, weight=1)
+        caption(ftrow, "FILE TYPE").grid(row=0, column=0, sticky="w")
+        self.filetype_seg = ctk.CTkSegmentedButton(
+            ftrow, values=["AUTO", "MP4", "MKV"], variable=self.filetype_var, width=214, height=34, corner_radius=0,
+            border_width=3, fg_color=INK, selected_color=YELLOW, selected_hover_color=YELLOW_HOVER,
+            unselected_color=TAPE, unselected_hover_color=TAPE_HOVER, text_color=BLACK,
+            font=font(11, "bold", "mono"), command=self._on_filetype_change)
+        self.filetype_seg.grid(row=0, column=1, sticky="e")
+        self.filetype_hint = ctk.CTkLabel(self.video_opts, text="", anchor="w", justify="left", wraplength=380,
+                                          font=font(12), text_color=MUTED, fg_color=SURFACE)
+        self.filetype_hint.grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self._update_filetype_hint()
 
         self.gif_opts = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
         self.gif_opts.grid(row=slot, column=0, sticky="ew", padx=12, pady=(10, 0))
@@ -984,6 +1000,31 @@ class App(ctk.CTk):
         if self.gif_menu is not None:
             self.gif_menu.configure(values=list(mapping))
 
+    FILETYPE_HINTS = {
+        "AUTO": "Auto keeps the video's own type (MP4 or MKV) at the best quality.",
+        "MP4": "Choose MP4 for better sharing: it plays everywhere, including WhatsApp.",
+        "MKV": "MKV is always saved as .mkv at the best quality. Some apps, like WhatsApp, can't play it properly.",
+    }
+
+    def _update_filetype_hint(self):
+        self.filetype_hint.configure(text=self.FILETYPE_HINTS.get(self.filetype_var.get(), ""))
+
+    def _plans_for_type(self, info):
+        """The quality list (with sizes) that matches the chosen file type."""
+        if not info:
+            return None
+        return (info.get("plans") if self.filetype_var.get() == "MP4" else info.get("plans_best")) or info.get("plans")
+
+    def _on_filetype_change(self, value):
+        self._update_filetype_hint()
+        settings = core.load_settings()
+        settings["file_type"] = value
+        core.save_settings(settings)
+        info = self.preview_info if (self.preview_url and self.preview_info and "error" not in self.preview_info) else None
+        plans = self._plans_for_type(info)
+        if plans and self.plan_url == self.preview_url:     # the streams and sizes depend on the type: refresh them
+            self._apply_quality_options(plans, self.current_quality()["key"], True)
+
     def _on_mode_change(self, mode):
         if mode == "GIF":
             self.video_opts.grid_remove()
@@ -1215,8 +1256,9 @@ class App(ctk.CTk):
             self.mode_var.set("GIF")
             self._on_mode_change("GIF")
         self._update_gif_hint()
-        if info.get("plans"):                       # real qualities + sizes for this video
-            self._apply_quality_options(info["plans"], self.current_quality()["key"], True)
+        plans = self._plans_for_type(info)
+        if plans:                                   # real qualities + sizes for this video
+            self._apply_quality_options(plans, self.current_quality()["key"], True)
             self.plan_url = url
 
     # ================================================================ queue
@@ -1252,6 +1294,8 @@ class App(ctk.CTk):
         opts = dict(folder=str(folder), name=name, quality=q["key"], playlist=playlist,
                     browser=self._browser_value(), fmt=q["fmt"] if use_plan else None)
         opts["mode"] = "video"
+        opts["container"] = self.filetype_var.get().lower()   # auto (the video's own type), mp4 or mkv
+        opts["mp4"] = opts["container"] == "mp4"              # only the MP4 choice converts a finished .mkv/.webm
         gif_label = history_label = ""
         gif_choice = None
         if self.mode_var.get() == "GIF":
@@ -1285,7 +1329,8 @@ class App(ctk.CTk):
                 history_label = f"GIF {width} px"
         settings = core.load_settings()
         settings.update({"folder": str(folder), "quality": q["key"] if opts["mode"] == "video" else settings.get("quality", q["key"]),
-                         "browser": self.browser_var.get(), "cookies_path": self.cookies_path})
+                         "browser": self.browser_var.get(), "cookies_path": self.cookies_path,
+                         "file_type": self.filetype_var.get()})
         if gif_choice and gif_choice != "original":
             settings["gif_preset"] = gif_choice
         core.save_settings(settings)

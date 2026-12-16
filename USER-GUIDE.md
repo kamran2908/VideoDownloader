@@ -19,8 +19,12 @@ You can keep adding more links. Videos download **one at a time, in order**, and
 
 ## Quality and file types
 - **Best available** gives the sharpest picture the video offers, up to 4K when it exists.
-- Videos up to 1080p are saved as **.mp4**, which opens everywhere. Very high resolutions (1440p and 4K) may be saved as **.mkv**.
-  If a .mkv doesn't play, open it with the free **VLC** player.
+- Under **Quality** there is a **File type** switch:
+  - **Auto** (the default) keeps the video's own type, at the best quality. Most videos come out as .mp4; some come out as .mkv.
+  - **MP4** is best for sharing. It plays everywhere, including WhatsApp. If a video only exists in a format that needs .mkv,
+    the app converts it to .mp4 for you after downloading.
+  - **MKV** is always saved as .mkv at the best quality. Some apps, like WhatsApp, can't play .mkv properly.
+  If a .mkv doesn't play, open it with the free **VLC** player. Very high resolutions (1440p and 4K) are always .mkv.
 - Sizes are estimates (marked with ~). The real file can differ a little.
 
 ## GIFs
