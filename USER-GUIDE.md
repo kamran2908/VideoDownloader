@@ -11,7 +11,9 @@
 1. Copy the video link from your browser.
 2. In the app, press **Paste** (or paste into the link box). After a moment a **preview** with the picture and title appears.
 3. Choose the **Quality**. Each choice shows its **file size** (for example `1080p60 · ~215 MB`), so you can check before downloading. Pick **Audio only (MP3)** for music. Downloads go to your Downloads folder by default.
-4. Press **Add to queue** (or press Enter). The download starts by itself.
+4. Press **ADD TO QUEUE** (or press Enter). The download starts by itself.
+
+The window is arranged in numbered steps: **01 Source** (the link and its preview), **02 Format** (video or GIF, and the quality), **03 Save to** (the folder, an optional file name of your own, and the whole-playlist box) and **04 Access** (the platform and **Browser login**). Everything is visible. Nothing is hidden behind menus.
 
 You can keep adding more links. Videos download **one at a time, in order**, and each has its own progress bar.
 
@@ -58,15 +60,20 @@ When a new version is out, a blue bar appears at the top: **Version X is availab
 Press **Update now**. The app downloads the update, installs it by itself, and opens again. Your settings and history are kept.
 Wait until your downloads finish first. **Later** hides the bar until you next open the app.
 
+## Colours and movement
+The colours mean something: **yellow** is what you've selected, **pink** is the main action, **blue** means working, **mint** means done or ready,
+**coral** means failed, and **lilac** means waiting. The stripes in a progress bar move while a download runs, new items slide into the queue,
+and buttons lift when you point at them and press in when you click.
+
 ## Light and dark theme
 Use the **System / Light / Dark** switch in the top right corner.
 
 ## If something goes wrong
 - **Update downloader** (bottom right): updates the hidden download engine, not the app. Press it first when a download that used to work fails. YouTube and X change often and this fixes most problems. The app also does it by itself every time it starts.
 - **"Needs you to be signed in" (age-restricted or sensitive posts, some Instagram or Facebook videos):**
-  sign in to the site in **Firefox**, then choose **firefox** under **Browser login** and press **Retry** on the card.
+  sign in to the site in **Firefox**, then choose **firefox** under **Browser login** (step **04 Access**) and press **Retry** on the card.
   Chrome and Edge often can't share their login with other programs, so Firefox works best.
-  Another way: pick **cookies.txt file...** under Browser login and choose a cookies file exported from your browser
+  Another way: pick **cookies.txt file...** under Browser login (step **04 Access**) and choose a cookies file exported from your browser
   (for example with the free "Get cookies.txt LOCALLY" extension). Treat that file like a password.
 - **Anything else that fails:** press **Copy error** on the card and send the text to the person who made the app.
   It contains the exact reason and the version numbers they need.

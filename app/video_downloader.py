@@ -12,6 +12,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +20,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
-from PIL import Image, ImageFile, ImageOps
+from PIL import Image, ImageDraw, ImageFile, ImageOps
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True      # a GIF preview only needs its first frame
 
@@ -55,42 +56,51 @@ NOTICE_TEXT = (
     "You are responsible for how you use this app."
 )
 
-PREVIEW_SIZE = (256, 144)
+PREVIEW_SIZE = (272, 153)
 THUMB_SIZE = (128, 72)
 M = 20                      # outer margin. The whole layout sits on an 8 px grid.
 
 # ----------------------------------------------------------------------------------------------
-# DESIGN SYSTEM  "brutalist utility"
-#   * one 8 px grid; everything is square (radius 0); 3 px ink borders; hard 6 px offset shadows
-#   * three type styles, one job each:  display = titles   mono = labels, data, status   body = sentences
-#   * paper + ink + ONE signal yellow. Blue only means progress; green / red only mean state.
-#   * nothing decorative: no gradients, no blur, no rounded corners
+# DESIGN SYSTEM  "neo-brutalism"
+#   LOOK    thick 3 px ink outlines, hard offset shadows (no blur), square corners, flat saturated colour.
+#           One cream "paper", one ink. Colour is used as meaning AND as personality:
+#             yellow = selected / highlight     pink  = the main action      blue  = working / progress
+#             mint   = success / ready          coral = failed / stop        lilac = waiting
+#   TYPE    display = titles   mono = labels, data, status   body = sentences
+#   MOTION  short (<= 200 ms), ease-out, always meaningful: buttons lift on hover and press into their shadow,
+#           new cards slide in, progress eases and its stripes move while work is happening, the active status
+#           pulses, the queue tab flashes when something is added. Nothing loops without a reason.
 # Every colour is a (light, dark) pair, so light / dark / system themes need no extra code.
 # ----------------------------------------------------------------------------------------------
-PAPER = ("#EFEBE0", "#0E0E0E")           # window
-SURFACE = ("#FFFFFF", "#181818")         # panels
-CARD = ("#F7F3E8", "#222222")            # cards on a panel
-FIELD = ("#FFFFFF", "#0E0E0E")           # text fields
-INK = ("#0B0B0B", "#F2EFE6")             # text, borders, shadows
-MUTED = ("#5B574D", "#A19D91")           # secondary text
-YELLOW = ("#FFD60A", "#FFD60A")          # the one accent: primary actions
-YELLOW_HOVER = ("#FFC400", "#FFE45C")
-BLUE = ("#0038FF", "#4D7CFF")            # progress
-RED = ("#FF3B30", "#FF5F56")             # failed
-GREEN = ("#30D158", "#30D158")           # done
-BLACK = ("#0B0B0B", "#0B0B0B")           # text that sits on yellow / green in both themes
+PAPER = ("#FFF6E0", "#16131F")           # window
+SURFACE = ("#FFFFFF", "#211D2E")         # panels
+CARD = ("#FFFBF0", "#2B2640")            # cards on a panel
+FIELD = ("#FFFFFF", "#16131F")           # text fields
+INK = ("#111111", "#FFF6E0")             # text, outlines, shadows
+MUTED = ("#6B6657", "#B2ABC4")           # secondary text
+YELLOW = ("#FFD93D", "#FFD93D")
+YELLOW_HOVER = ("#FFC800", "#FFE57A")
+PINK = ("#FF6B9E", "#FF6B9E")
+PINK_HOVER = ("#FF4D8D", "#FF8FB6")
+BLUE = ("#6CB4FF", "#6CB4FF")
+BLUE_DARK = ("#3F8EE6", "#3F8EE6")
+MINT = ("#4DE3A0", "#4DE3A0")
+CORAL = ("#FF6B5E", "#FF6B5E")
+LILAC = ("#C8B6FF", "#C8B6FF")
+BLACK = ("#111111", "#111111")           # text that sits on a colour block, in both themes
 WHITE = ("#FFFFFF", "#FFFFFF")
-THUMB = ("#BDB7A4", "#4A4A4A")          # scrollbar thumb
-TAPE = ("#E9E4D4", "#E9E4D4")            # unselected segment
-TAPE_HOVER = ("#DDD7C4", "#DDD7C4")
-MENU_HOVER = ("#FFD60A", "#3A3A3A")
+TAPE = ("#FFFFFF", "#F4EEDD")            # unselected segment (readable with black text in both themes)
+TAPE_HOVER = ("#FFF1B8", "#FFE9A0")
+THUMB = ("#D9D0B8", "#4A4560")           # scrollbar thumb
+MENU_HOVER = ("#FFD93D", "#3A3550")
+RED, GREEN = CORAL, MINT
 
-CHIP = {                                  # status -> (fill, text colour)
-    "Queued": (SURFACE, INK),
-    "Downloading": (BLUE, WHITE),
-    "Done": (GREEN, BLACK),
-    "Failed": (RED, WHITE),
-    "Cancelled": (SURFACE, MUTED),
+CHIP = {                                  # status -> (fill, text colour, bar fill, bar stripes)
+    "Queued": (LILAC, BLACK, LILAC, LILAC),
+    "Downloading": (BLUE, BLACK, BLUE, BLUE_DARK),
+    "Done": (MINT, BLACK, MINT, MINT),
+    "Failed": (CORAL, BLACK, CORAL, CORAL),
+    "Cancelled": (TAPE, BLACK, TAPE, TAPE),
 }
 FINISHED = ("Done", "Failed", "Cancelled")
 
@@ -107,6 +117,44 @@ def font(size=12, weight="normal", kind="body"):
     return ctk.CTkFont(family=family, size=size, weight=weight)
 
 
+def concrete(colour):
+    """A (light, dark) pair -> the hex colour for the theme that is active right now (for plain tk widgets)."""
+    return colour[1] if ctk.get_appearance_mode() == "Dark" else colour[0]
+
+
+# ---- motion ---------------------------------------------------------------------------------------
+def ease_out(t):
+    return 1 - (1 - t) ** 3
+
+
+def tween(widget, ms, step, done=None):
+    """Call step(progress) from 0 to 1 over `ms` milliseconds (about 60 fps, ease-out). Safe if the widget dies."""
+    t0 = time.time()
+
+    def frame():
+        try:
+            if not widget.winfo_exists():
+                return
+            t = min(1.0, (time.time() - t0) * 1000.0 / max(ms, 1))
+            step(ease_out(t))
+            if t < 1.0:
+                widget.after(16, frame)
+            elif done:
+                done()
+        except tk.TclError:
+            pass
+
+    frame()
+
+
+def slide_in(widget, start=40, ms=170, end_pad=0, pad_right=0):
+    """Slide a gridded widget in from the left by animating its left padding."""
+    try:
+        tween(widget, ms, lambda e: widget.grid_configure(padx=(int(end_pad + start * (1 - e)), pad_right)))
+    except tk.TclError:
+        pass
+
+
 def stripes(size, a, b, step=10):
     img = Image.new("RGB", size, a)
     px = img.load()
@@ -119,12 +167,13 @@ def stripes(size, a, b, step=10):
 
 def placeholder_ctk(size):
     """Hatched placeholder instead of a grey box (a different tone for light and dark)."""
-    return ctk.CTkImage(light_image=stripes(size, (226, 221, 205), (214, 209, 192)),
-                        dark_image=stripes(size, (36, 36, 36), (28, 28, 28)), size=size)
+    return ctk.CTkImage(light_image=stripes(size, (255, 236, 179), (255, 226, 140)),
+                        dark_image=stripes(size, (43, 38, 64), (36, 32, 54)), size=size)
 
 
+# ---- building blocks --------------------------------------------------------------------------------
 def hard_box(parent, bg=PAPER, fg=SURFACE, shadow=6, border=3, **kw):
-    """A panel with a 3 px ink border and a hard (un-blurred) offset shadow. Returns (outer, panel)."""
+    """A panel with a 3 px ink outline and a hard (un-blurred) offset shadow. Returns (outer, panel)."""
     outer = ctk.CTkFrame(parent, fg_color=bg, corner_radius=0, border_width=0)
     outer.grid_columnconfigure(0, weight=1)
     outer.grid_rowconfigure(0, weight=1)
@@ -136,10 +185,12 @@ def hard_box(parent, bg=PAPER, fg=SURFACE, shadow=6, border=3, **kw):
 
 
 _BUTTON_LOOKS = {                         # kind -> (fill, hover, text)
-    "ghost": (SURFACE, PAPER, INK),
-    "primary": (YELLOW, YELLOW_HOVER, BLACK),
+    "ghost": (SURFACE, MENU_HOVER, INK),
+    "primary": (PINK, PINK_HOVER, BLACK),
+    "yellow": (YELLOW, YELLOW_HOVER, BLACK),
+    "mint": (MINT, ("#37D08C", "#7CF0BE"), BLACK),
     "ink": (INK, MUTED, PAPER),
-    "danger": (RED, ("#E02D23", "#FF8078"), WHITE),
+    "danger": (CORAL, ("#F2503F", "#FF9086"), BLACK),
 }
 
 
@@ -158,7 +209,10 @@ def button(parent, text, command=None, kind="ghost", **kw):
 
 
 def hard_button(parent, text, command, bg=SURFACE, kind="primary", shadow=6, **kw):
-    """A button with a hard shadow that 'presses in' when clicked. Returns (outer, button)."""
+    """
+    A button with a hard shadow. On hover it lifts toward its shadow, on press it sinks fully into it.
+    Returns (outer, button).
+    """
     outer = ctk.CTkFrame(parent, fg_color=bg, corner_radius=0, border_width=0)
     outer.grid_columnconfigure(0, weight=1)
     outer.grid_rowconfigure(0, weight=1)
@@ -166,8 +220,50 @@ def hard_button(parent, text, command, bg=SURFACE, kind="primary", shadow=6, **k
     shade.grid(row=0, column=0, sticky="nsew", padx=(shadow, 0), pady=(shadow, 0))
     btn = button(parent=outer, text=text, command=command, kind=kind, **kw)
     btn.grid(row=0, column=0, sticky="nsew", padx=(0, shadow), pady=(0, shadow))
-    btn.bind("<ButtonPress-1>", lambda e: btn.grid_configure(padx=(shadow, 0), pady=(shadow, 0)), add="+")
-    btn.bind("<ButtonRelease-1>", lambda e: btn.grid_configure(padx=(0, shadow), pady=(0, shadow)), add="+")
+
+    st = {"off": 0.0, "token": 0, "hover": False}
+
+    def put(off):
+        o = int(round(off))
+        btn.grid_configure(padx=(o, shadow - o), pady=(o, shadow - o))
+
+    def go(target, ms=80):
+        st["token"] += 1
+        token, start = st["token"], st["off"]
+
+        def step(e):
+            if token == st["token"]:
+                st["off"] = start + (target - start) * e
+                put(st["off"])
+
+        tween(btn, ms, step)
+
+    def enabled():
+        try:
+            return str(btn.cget("state")) != "disabled"
+        except Exception:
+            return True
+
+    def enter(_):
+        st["hover"] = True
+        if enabled():
+            go(shadow / 2)
+
+    def leave(_):
+        st["hover"] = False
+        go(0)
+
+    def press(_):
+        if enabled():
+            go(shadow, 45)
+
+    def release(_):
+        go(shadow / 2 if st["hover"] and enabled() else 0, 90)
+
+    btn.bind("<Enter>", enter, add="+")
+    btn.bind("<Leave>", leave, add="+")
+    btn.bind("<ButtonPress-1>", press, add="+")
+    btn.bind("<ButtonRelease-1>", release, add="+")
     return outer, btn
 
 
@@ -206,8 +302,61 @@ def caption(parent, text, bg=SURFACE, **kw):
     return ctk.CTkLabel(parent, **opts)
 
 
+class StripedBar(tk.Canvas):
+    """
+    Progress bar: ink outline, flat colour fill, and moving stripes while it is working.
+    The fill eases toward its target instead of jumping. App._tick() animates it.
+    """
+
+    def __init__(self, parent, height=20, track=SURFACE):
+        super().__init__(parent, width=10, height=height, highlightthickness=0, bd=0, bg=concrete(track))
+        self.track, self.fill, self.stripe = track, BLUE, BLUE_DARK
+        self.target = self.shown = 0.0
+        self.active = False
+        self.phase = 0
+        self.bind("<Configure>", lambda e: self.redraw())
+
+    def set(self, value):
+        self.target = max(0.0, min(1.0, float(value)))
+
+    def set_look(self, fill, stripe, active):
+        self.fill, self.stripe, self.active = fill, stripe, active
+        self.redraw()
+
+    def tick(self):
+        changed = False
+        if abs(self.target - self.shown) > 0.002:
+            self.shown += (self.target - self.shown) * 0.3
+            changed = True
+        elif self.shown != self.target:
+            self.shown, changed = self.target, True
+        if self.active:
+            self.phase = (self.phase + 2) % 24
+            changed = True
+        if changed:
+            self.redraw()
+
+    def redraw(self):
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+            if w < 8 or h < 8:
+                return
+            b = 3
+            self.delete("all")
+            self.configure(bg=concrete(self.track))
+            fw = int((w - 2 * b) * self.shown)
+            if fw > 0:
+                self.create_rectangle(b, b, b + fw, h - b, fill=concrete(self.fill), width=0)
+                if self.active:
+                    self.create_line(b, h / 2, b + fw, h / 2, width=h - 2 * b, fill=concrete(self.stripe),
+                                     dash=(10, 14), dashoffset=-self.phase)
+            self.create_rectangle(b / 2, b / 2, w - b / 2 - 1, h - b / 2 - 1, outline=concrete(INK), width=b)
+        except tk.TclError:
+            pass
+
+
 class BrutalTabs:
-    """Two blocky tabs: the active one is inverted (ink fill). Same small API the app already used."""
+    """Blocky tabs: the active one is yellow. Switching slides the new view in; flash() draws the eye to a tab."""
 
     def __init__(self, parent, names, bg=SURFACE, command=None):
         self.command, self.views, self.buttons, self.current = command, {}, {}, names[0]
@@ -223,11 +372,14 @@ class BrutalTabs:
     def _style(self):
         for name, b in self.buttons.items():
             on = name == self.current
-            b.configure(fg_color=INK if on else SURFACE, hover_color=INK if on else PAPER,
-                        text_color=PAPER if on else INK)
+            b.configure(fg_color=YELLOW if on else SURFACE, hover_color=YELLOW_HOVER if on else MENU_HOVER,
+                        text_color=BLACK if on else INK)
 
     def _click(self, name):
+        changed = name != self.current
         self.set(name)
+        if changed:
+            slide_in(self.views[name], start=36, ms=170, end_pad=0)
         if self.command:
             self.command()
 
@@ -242,6 +394,11 @@ class BrutalTabs:
 
     def label(self, name, text):
         self.buttons[name].configure(text=text.upper())
+
+    def flash(self, name, colour=PINK):
+        b = self.buttons[name]
+        b.configure(fg_color=colour)
+        b.after(260, self._style)
 
 
 def shorten(text, limit):
@@ -313,8 +470,8 @@ class App(ctk.CTk):
         except Exception:
             scale = 1.0
         avail = int(self.winfo_screenheight() / scale) - 110          # taskbar + title bar
-        self.geometry(f"1180x{min(880, max(avail, 600))}")
-        self.minsize(1040, 580)
+        self.geometry(f"1260x{min(880, max(avail, 600))}")
+        self.minsize(1120, 580)
         self.after(250, self._set_icon)
 
         self.msgs = queue.Queue()
@@ -365,6 +522,8 @@ class App(ctk.CTk):
         self._refresh_gif_presets(settings.get("gif_preset", "Medium"))
         self.theme_var = ctk.StringVar(value=theme.upper())
         self.status_var = ctk.StringVar(value="CHECKING FOR UPDATES...")
+        self._tick_n = 0
+        self._loading_preview = False
         self.engine_var = ctk.StringVar(value=f"App {core.APP_VERSION}")
 
         self._build_ui()
@@ -385,6 +544,7 @@ class App(ctk.CTk):
         self._sync_empty()
         self.refresh_history()
         self._poll()
+        self._tick()
 
     # ================================================================ UI building
 
@@ -401,37 +561,44 @@ class App(ctk.CTk):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(2, weight=1)
 
-        # ---- header: a big title, one mono line, a heavy rule
+        # ---- header: logo tile, big title, theme switch, and a four-colour rule
         head = ctk.CTkFrame(self, fg_color=PAPER, corner_radius=0)
         head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=M, pady=(M - 4, 0))
-        head.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(head, text="VIDEO DOWNLOADER", anchor="w", font=font(26, "bold", "display"),
-                     text_color=INK, fg_color=PAPER).grid(row=0, column=0, sticky="w")
+        head.grid_columnconfigure(1, weight=1)
+        logo_outer, logo = hard_box(head, bg=PAPER, fg=YELLOW, shadow=5)
+        logo_outer.grid(row=0, column=0, rowspan=2, padx=(0, 18), pady=(0, 5))
+        ctk.CTkLabel(logo, text="↓", width=54, height=54, fg_color=YELLOW, text_color=BLACK,
+                     font=font(30, "bold", "display")).grid(padx=4, pady=3)
+        ctk.CTkLabel(head, text="VIDEO DOWNLOADER", anchor="w", font=font(28, "bold", "display"),
+                     text_color=INK, fg_color=PAPER).grid(row=0, column=1, sticky="sw")
         ctk.CTkLabel(head, text="VIDEOS + GIFS FROM YOUTUBE, X AND MORE   //   ONLY SAVE WHAT YOU OWN OR MAY SAVE",
                      anchor="w", font=font(11, "normal", "mono"), text_color=MUTED, fg_color=PAPER).grid(
-            row=1, column=0, sticky="w", pady=(2, 0))
+            row=1, column=1, sticky="nw")
         ctk.CTkSegmentedButton(
             head, values=["SYSTEM", "LIGHT", "DARK"], variable=self.theme_var,
             command=lambda v: self.change_theme(v.title()), width=252, height=40, corner_radius=0, border_width=3,
             fg_color=INK, selected_color=YELLOW, selected_hover_color=YELLOW_HOVER, unselected_color=TAPE,
             unselected_hover_color=TAPE_HOVER, text_color=BLACK, font=font(11, "bold", "mono"),
-        ).grid(row=0, column=1, rowspan=2, sticky="e")
-        ctk.CTkFrame(head, width=1, height=5, fg_color=INK, corner_radius=0).grid(
-            row=2, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        ).grid(row=0, column=2, rowspan=2, sticky="e")
+        rule = ctk.CTkFrame(head, fg_color=INK, corner_radius=0, width=1, height=16)
+        rule.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        for i, colour in enumerate((YELLOW, PINK, BLUE, MINT)):
+            rule.grid_columnconfigure(i, weight=1)
+            ctk.CTkFrame(rule, fg_color=colour, corner_radius=0, width=1, height=10).grid(
+                row=0, column=i, sticky="ew", padx=(3, 3 if i == 3 else 0), pady=3)
 
-        # ---- update banner (hidden until a newer version is found): a yellow slab
-        self.banner, bcard = hard_box(self, bg=PAPER, fg=YELLOW)
+        # ---- update banner (hidden until a newer version is found): a mint slab
+        self.banner, bcard = hard_box(self, bg=PAPER, fg=MINT)
         self.banner.grid(row=1, column=0, columnspan=2, sticky="ew", padx=M, pady=(16, 0))
         bcard.grid_columnconfigure(0, weight=1)
         self.banner_label = ctk.CTkLabel(bcard, text="", anchor="w", font=font(13, "bold", "mono"),
-                                         text_color=BLACK, fg_color=YELLOW)
+                                         text_color=BLACK, fg_color=MINT)
         self.banner_label.grid(row=0, column=0, sticky="w", padx=16, pady=(12, 0))
-        self.banner_sub = ctk.CTkLabel(bcard, text="", anchor="w", font=font(12), text_color=BLACK, fg_color=YELLOW)
+        self.banner_sub = ctk.CTkLabel(bcard, text="", anchor="w", font=font(12), text_color=BLACK, fg_color=MINT)
         self.banner_sub.grid(row=1, column=0, sticky="w", padx=16, pady=(0, 12))
-        self.banner_bar = ctk.CTkProgressBar(bcard, height=14, corner_radius=0, border_width=3, border_color=INK,
-                                             fg_color=SURFACE, progress_color=BLACK)
-        self.banner_bar.set(0)
-        bb = ctk.CTkFrame(bcard, fg_color=YELLOW, corner_radius=0)
+        self.banner_bar = StripedBar(bcard, height=20)
+        self.banner_bar.set_look(PINK, ("#E5457E", "#E5457E"), True)
+        bb = ctk.CTkFrame(bcard, fg_color=MINT, corner_radius=0)
         bb.grid(row=0, column=1, rowspan=2, padx=14)
         self.banner_now = button(bb, "UPDATE NOW", self.start_update, "ink", width=130)
         self.banner_now.grid(row=0, column=0, padx=4)
@@ -443,7 +610,7 @@ class App(ctk.CTk):
 
         # ---- left: the form. It scrolls if the window is short; ADD TO QUEUE stays pinned at the bottom.
         left_outer, left_card = hard_box(self, bg=PAPER, fg=SURFACE)
-        left_outer.configure(width=438)
+        left_outer.configure(width=468)
         left_outer.grid_propagate(False)
         left_outer.grid(row=2, column=0, sticky="ns", padx=(M, 12), pady=(M - 4, 16))
         left_card.grid_columnconfigure(0, weight=1)
@@ -454,25 +621,26 @@ class App(ctk.CTk):
         form.grid_columnconfigure(0, weight=1)
         rows = iter(range(1, 100))
 
-        def section(num, title, first=False):
+        def section(num, title, colour, first=False):
             f = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
             f.grid(row=next(rows), column=0, sticky="ew", padx=12, pady=(4 if first else 16, 8))
             f.grid_columnconfigure(2, weight=1)
-            ctk.CTkLabel(f, text=num, width=34, height=24, corner_radius=0, fg_color=YELLOW, text_color=BLACK,
+            ctk.CTkLabel(f, text=num, width=36, height=26, corner_radius=0, fg_color=colour, text_color=BLACK,
                          font=font(11, "bold", "mono")).grid(row=0, column=0)
             ctk.CTkLabel(f, text=title, fg_color=SURFACE, text_color=INK, font=font(12, "bold", "mono")).grid(
                 row=0, column=1, padx=(10, 0))
-            ctk.CTkFrame(f, width=1, height=3, fg_color=INK, corner_radius=0).grid(row=0, column=2, sticky="ew", padx=(12, 0))
+            ctk.CTkFrame(f, width=1, height=3, fg_color=INK, corner_radius=0).grid(
+                row=0, column=2, sticky="ew", padx=(12, 0))
 
         # 01 SOURCE
-        section("01", "SOURCE", first=True)
+        section("01", "SOURCE", YELLOW, first=True)
         ur = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
         ur.grid(row=next(rows), column=0, sticky="ew", padx=12)
         ur.grid_columnconfigure(0, weight=1)
         self.url_entry = entry(ur, textvariable=self.url_var, height=44)
         self.url_entry.grid(row=0, column=0, sticky="ew")
         self.url_entry.bind("<Return>", lambda e: self.add_to_queue())
-        button(ur, "PASTE", self.paste, "ghost", width=88, height=44).grid(row=0, column=1, padx=(8, 0))
+        button(ur, "PASTE", self.paste, "yellow", width=88, height=44).grid(row=0, column=1, padx=(8, 0))
 
         pf = ctk.CTkFrame(form, fg_color=INK, corner_radius=0)
         pf.grid(row=next(rows), column=0, padx=12, pady=(12, 6), sticky="w")
@@ -480,7 +648,7 @@ class App(ctk.CTk):
                                           height=PREVIEW_SIZE[1], corner_radius=0, text_color=INK,
                                           font=font(12, "bold", "mono"), image=placeholder_ctk(PREVIEW_SIZE))
         self.preview_label.grid(padx=3, pady=3)
-        self.preview_title = ctk.CTkLabel(form, text="", wraplength=330, justify="left", anchor="w",
+        self.preview_title = ctk.CTkLabel(form, text="", wraplength=360, justify="left", anchor="w",
                                           font=font(14, "bold"), text_color=INK, fg_color=SURFACE, height=36)
         self.preview_title.grid(row=next(rows), column=0, sticky="ew", padx=12)
         self.preview_meta = ctk.CTkLabel(form, text="", anchor="w", font=font(11, "normal", "mono"),
@@ -490,7 +658,7 @@ class App(ctk.CTk):
         self.preview_meta.grid_remove()
 
         # 02 FORMAT
-        section("02", "FORMAT")
+        section("02", "FORMAT", PINK)
         mode_row = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
         mode_row.grid(row=next(rows), column=0, sticky="ew", padx=12)
         mode_row.grid_columnconfigure(0, weight=1)
@@ -503,14 +671,14 @@ class App(ctk.CTk):
 
         slot = next(rows)
         self.video_opts = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
-        self.video_opts.grid(row=slot, column=0, sticky="ew", padx=12, pady=(14, 0))
+        self.video_opts.grid(row=slot, column=0, sticky="ew", padx=12, pady=(10, 0))
         self.video_opts.grid_columnconfigure(0, weight=1)
         caption(self.video_opts, "QUALITY / SIZE").grid(row=0, column=0, sticky="w", pady=(0, 6))
         qwrap, self.quality_menu = option_menu(self.video_opts, self.quality_var, list(self.quality_options))
         qwrap.grid(row=1, column=0, sticky="ew")
 
         self.gif_opts = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
-        self.gif_opts.grid(row=slot, column=0, sticky="ew", padx=12, pady=(14, 0))
+        self.gif_opts.grid(row=slot, column=0, sticky="ew", padx=12, pady=(10, 0))
         self.gif_opts.grid_columnconfigure(0, weight=1)
         caption(self.gif_opts, "GIF SIZE").grid(row=0, column=0, sticky="w", pady=(0, 6))
         gwrap, self.gif_menu = option_menu(self.gif_opts, self.gif_preset_var, list(self.gif_preset_options),
@@ -523,36 +691,35 @@ class App(ctk.CTk):
         caption(trow, "TO").grid(row=0, column=2, padx=(18, 8))
         entry(trow, textvariable=self.gif_to_var, width=84, height=38).grid(row=0, column=3)
         caption(trow, "M:SS").grid(row=0, column=4, padx=(12, 0))
-        self.gif_hint = ctk.CTkLabel(self.gif_opts, text="", anchor="w", justify="left", wraplength=330,
+        self.gif_hint = ctk.CTkLabel(self.gif_opts, text="", anchor="w", justify="left", wraplength=360,
                                      font=font(12), text_color=MUTED, fg_color=SURFACE)
         self.gif_hint.grid(row=3, column=0, sticky="w", pady=(10, 0))
         self.gif_opts.grid_remove()
         self.gif_from_var.trace_add("write", lambda *_: self._update_gif_hint())
         self.gif_to_var.trace_add("write", lambda *_: self._update_gif_hint())
 
-        # 03 SAVE TO  (the folder is always visible; the rarely used options sit behind MORE OPTIONS)
-        section("03", "SAVE TO")
+        # 03 SAVE TO  (folder, optional file name, playlist: all visible, no hidden menus)
+        section("03", "SAVE TO", MINT)
         frow = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
         frow.grid(row=next(rows), column=0, sticky="ew", padx=12)
         frow.grid_columnconfigure(0, weight=1)
         entry(frow, textvariable=self.folder_var).grid(row=0, column=0, sticky="ew")
-        button(frow, "BROWSE", self.browse, "ghost", width=96, height=40).grid(row=0, column=1, padx=(8, 0))
+        button(frow, "BROWSE", self.browse, "mint", width=96, height=40).grid(row=0, column=1, padx=(8, 0))
+        nrow = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
+        nrow.grid(row=next(rows), column=0, sticky="ew", padx=12, pady=(14, 0))
+        nrow.grid_columnconfigure(0, weight=1)
+        caption(nrow, "FILE NAME  (OPTIONAL)").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        ctk.CTkCheckBox(nrow, text="PLAYLIST", variable=self.playlist_var, corner_radius=0, border_width=3,
+                        border_color=INK, fg_color=YELLOW, hover_color=YELLOW_HOVER, checkmark_color=BLACK,
+                        text_color=INK, font=font(11, "bold", "mono"), checkbox_width=22, checkbox_height=22,
+                        width=100).grid(row=0, column=1, sticky="e", pady=(0, 6))
+        self.name_entry = entry(nrow, placeholder_text="USES THE VIDEO TITLE")
+        self.name_entry.grid(row=1, column=0, columnspan=2, sticky="ew")
 
-        self.more_btn = button(form, "+  MORE OPTIONS", self._toggle_more, "ghost", height=38)
-        self.more_btn.grid(row=next(rows), column=0, sticky="ew", padx=12, pady=(22, 0))
-        self.more_opts = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
-        self.more_opts.grid(row=next(rows), column=0, sticky="ew", padx=12, pady=(14, 14))
-        self.more_opts.grid_columnconfigure(0, weight=1)
-        caption(self.more_opts, "FILE NAME  (OPTIONAL)").grid(row=0, column=0, sticky="w", pady=(0, 6))
-        self.name_entry = entry(self.more_opts, placeholder_text="USES THE VIDEO TITLE")
-        self.name_entry.grid(row=1, column=0, sticky="ew")
-        ctk.CTkCheckBox(self.more_opts, text="DOWNLOAD THE WHOLE PLAYLIST", variable=self.playlist_var,
-                        corner_radius=0, border_width=3, border_color=INK, fg_color=YELLOW,
-                        hover_color=YELLOW_HOVER, checkmark_color=BLACK, text_color=INK,
-                        font=font(11, "bold", "mono"), checkbox_width=24, checkbox_height=24).grid(
-            row=2, column=0, sticky="w", pady=(16, 0))
-        two = ctk.CTkFrame(self.more_opts, fg_color=SURFACE, corner_radius=0)
-        two.grid(row=3, column=0, sticky="ew", pady=(16, 0))
+        # 04 ACCESS
+        section("04", "ACCESS", BLUE)
+        two = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
+        two.grid(row=next(rows), column=0, sticky="ew", padx=12, pady=(0, 14))
         two.grid_columnconfigure((0, 1), weight=1)
         caption(two, "PLATFORM").grid(row=0, column=0, sticky="w", pady=(0, 6))
         caption(two, "BROWSER LOGIN (IF ASKED)").grid(row=0, column=1, sticky="w", padx=(10, 0), pady=(0, 6))
@@ -560,7 +727,6 @@ class App(ctk.CTk):
         pwrap.grid(row=1, column=0, sticky="ew")
         bwrap, _bm = option_menu(two, self.browser_var, core.BROWSERS, command=self._on_browser_change)
         bwrap.grid(row=1, column=1, sticky="ew", padx=(10, 0))
-        self.more_opts.grid_remove()
 
         add_outer, _add = hard_button(left_card, "ADD TO QUEUE  →", self.add_to_queue, bg=SURFACE, kind="primary",
                                       height=58, font=font(16, "bold", "display"))
@@ -588,7 +754,8 @@ class App(ctk.CTk):
             bar.grid_columnconfigure(0, weight=1)
             caption(bar, bar_text).grid(row=0, column=0, sticky="w")
             button(bar, clear_text, clear_cmd, "ghost", width=170, height=34).grid(row=0, column=1)
-            scroll = ctk.CTkScrollableFrame(v, fg_color=SURFACE, corner_radius=0, scrollbar_button_color=THUMB, scrollbar_button_hover_color=INK)
+            scroll = ctk.CTkScrollableFrame(v, fg_color=SURFACE, corner_radius=0, scrollbar_button_color=THUMB,
+                                            scrollbar_button_hover_color=INK)
             square_scrollbar(scroll).grid(row=1, column=0, sticky="nsew", padx=2, pady=(0, 2))
             scroll.grid_columnconfigure(0, weight=1)
             return v, scroll
@@ -601,39 +768,91 @@ class App(ctk.CTk):
         self.empty_label = None
         self._make_empty_label()
 
-        # ---- footer
+        # ---- footer: a status chip whose colour says what is going on
         foot = ctk.CTkFrame(self, fg_color=PAPER, corner_radius=0)
         foot.grid(row=3, column=0, columnspan=2, sticky="ew", padx=M, pady=(0, 16))
-        foot.grid_columnconfigure(0, weight=1)
-        ctk.CTkFrame(foot, width=1, height=3, fg_color=INK, corner_radius=0).grid(
-            row=0, column=0, columnspan=3, sticky="ew", pady=(0, 10))
-        ctk.CTkLabel(foot, textvariable=self.status_var, anchor="w", font=font(12, "bold", "mono"),
-                     text_color=INK, fg_color=PAPER).grid(row=1, column=0, sticky="w")
+        foot.grid_columnconfigure(1, weight=1)
+        self.status_chip = ctk.CTkFrame(foot, fg_color=YELLOW, corner_radius=0, border_width=3, border_color=INK)
+        self.status_chip.grid(row=0, column=0, sticky="w")
+        self.status_label = ctk.CTkLabel(self.status_chip, textvariable=self.status_var, anchor="w",
+                                         font=font(12, "bold", "mono"), text_color=BLACK, fg_color=YELLOW)
+        self.status_label.grid(padx=14, pady=5)
         ctk.CTkLabel(foot, textvariable=self.engine_var, font=font(11, "normal", "mono"), text_color=MUTED,
-                     fg_color=PAPER).grid(row=1, column=1, padx=16)
+                     fg_color=PAPER).grid(row=0, column=1, padx=16, sticky="e")
         self.update_btn = button(foot, "UPDATE DOWNLOADER", self.manual_update, "ghost", width=200, height=34)
-        self.update_btn.grid(row=1, column=2)
+        self.update_btn.grid(row=0, column=2)
+        self.status_var.trace_add("write", self._recolor_status)
+        self._recolor_status()
 
-    def _toggle_more(self):
-        if self.more_opts.winfo_ismapped():
-            self.more_opts.grid_remove()
-            self.more_btn.configure(text="+  MORE OPTIONS")
+    def _recolor_status(self, *_):
+        """The footer chip's colour tells you the state at a glance."""
+        t = self.status_var.get().upper()
+        if "FAIL" in t:
+            fill = CORAL
+        elif "DOWNLOADING" in t or "UPDATING" in t:
+            fill = BLUE
+        elif "READY" in t or "FINISHED" in t:
+            fill = MINT
         else:
-            self.more_opts.grid()
-            self.more_btn.configure(text="\u2212  FEWER OPTIONS")
+            fill = YELLOW
+        try:
+            self.status_chip.configure(fg_color=fill)
+            self.status_label.configure(fg_color=fill)
+        except Exception:
+            pass
 
     def _make_empty_label(self):
         """(Re)create the 'queue is empty' text. Rebuilt on theme change so its background follows the theme."""
         if self.empty_label is not None:
             self.empty_label.destroy()
         self.empty_label = ctk.CTkLabel(
-            self.queue_frame, text="[ EMPTY ]\n\nPASTE A LINK ON THE LEFT,\nTHEN PRESS  ADD TO QUEUE.",
-            font=font(12, "bold", "mono"), text_color=MUTED, justify="center", fg_color=SURFACE)
+            self.queue_frame, text=self._empty_text(0), font=font(12, "bold", "mono"), text_color=MUTED,
+            justify="center", fg_color=SURFACE)
         self._sync_empty()
+
+    @staticmethod
+    def _empty_text(bob):
+        return "[ EMPTY ]\n\n" + (" " * bob) + "◀  PASTE A LINK ON THE LEFT,\nTHEN PRESS  ADD TO QUEUE."
 
     def _update_tab_labels(self):
         n = len(self.items)
         self.tabs.label("Queue", f"Queue  {n}" if n else "Queue")
+
+    # ================================================================ motion (one 25 fps ticker for everything that moves)
+
+    def _tick(self):
+        if self.closing:
+            return
+        self._tick_n += 1
+        n = self._tick_n
+        for it in self.items:
+            w = it.w
+            if not w:
+                continue
+            try:
+                w["bar"].tick()
+                if it.status == "Downloading" and n % 12 == 0:            # the live status gently pulses
+                    w["chip_label"].configure(text=("●  " if (n // 12) % 2 == 0 else "○  ") + "DOWNLOADING")
+            except tk.TclError:
+                pass
+        try:
+            if self.banner_bar.winfo_ismapped():
+                self.banner_bar.tick()
+            if self._loading_preview and n % 8 == 0:                     # "LOOKING UP . . ."
+                self.preview_label.configure(text="LOOKING UP" + " ." * ((n // 8) % 4))
+            if self.empty_label is not None and n % 14 == 0 and self.empty_label.winfo_ismapped():
+                self.empty_label.configure(text=self._empty_text((n // 14) % 2 * 2))    # the arrow nudges left / right
+        except tk.TclError:
+            pass
+        self.after(40, self._tick)
+
+    def _recolor_canvases(self):
+        """Plain tk canvases don't follow the theme by themselves: redraw them in the new colours."""
+        for it in getattr(self, "items", []):
+            if it.w:
+                it.w["bar"].redraw()
+        if getattr(self, "banner_bar", None) is not None:
+            self.banner_bar.redraw()
 
     @staticmethod
     def _ctk_image(pil, size):
@@ -654,11 +873,13 @@ class App(ctk.CTk):
 
         outer, card = hard_box(dlg, bg=PAPER, fg=SURFACE)
         outer.pack(padx=28, pady=28)
+        plate = ctk.CTkFrame(card, fg_color=YELLOW, corner_radius=0)
+        plate.pack(fill="x", padx=3, pady=(3, 0))
+        ctk.CTkLabel(plate, text="BEFORE YOU START", font=font(22, "bold", "display"), text_color=BLACK,
+                     fg_color=YELLOW).pack(anchor="w", padx=24, pady=(16, 14))
+        ctk.CTkFrame(card, width=1, height=3, fg_color=INK, corner_radius=0).pack(fill="x", padx=3)
         inner = ctk.CTkFrame(card, fg_color=SURFACE, corner_radius=0)
-        inner.pack(padx=26, pady=24)
-        ctk.CTkLabel(inner, text="BEFORE YOU START", font=font(22, "bold", "display"), text_color=INK,
-                     fg_color=SURFACE).pack(anchor="w")
-        ctk.CTkFrame(inner, width=1, height=5, fg_color=INK, corner_radius=0).pack(fill="x", pady=(10, 14))
+        inner.pack(padx=24, pady=(18, 22))
         ctk.CTkLabel(inner, text=NOTICE_TEXT, wraplength=440, justify="left", font=font(13), text_color=INK,
                      fg_color=SURFACE).pack(anchor="w", pady=(0, 18))
 
@@ -673,7 +894,7 @@ class App(ctk.CTk):
 
         def toggle():
             on = agree.get()
-            cont.configure(state="normal" if on else "disabled", fg_color=YELLOW if on else TAPE)
+            cont.configure(state="normal" if on else "disabled", fg_color=PINK if on else TAPE)
 
         ctk.CTkCheckBox(inner, text="I UNDERSTAND AND AGREE", variable=agree, command=toggle, corner_radius=0,
                         border_width=3, border_color=INK, fg_color=YELLOW, hover_color=YELLOW_HOVER,
@@ -727,6 +948,7 @@ class App(ctk.CTk):
         super()._set_appearance_mode(mode_string)
         if getattr(self, "_titlebar_ready", False):
             self._apply_titlebar(mode_string)
+            self._recolor_canvases()
 
     def _apply_titlebar(self, mode_string):
         """Make the Windows title bar light or dark WITHOUT hiding the window."""
@@ -889,6 +1111,7 @@ class App(ctk.CTk):
     def _clear_preview(self):
         self.preview_token += 1
         self.preview_url, self.preview_info, self.preview_thumb = "", None, None
+        self._loading_preview = False
         self._show_preview_image(None, "Preview appears here")
         self._set_preview_text()
         self._default_quality_options()
@@ -919,6 +1142,7 @@ class App(ctk.CTk):
         token = self.preview_token
         self.preview_url, self.preview_info, self.preview_thumb = url, None, None
         self._show_preview_image(None, "Looking up this link...")
+        self._loading_preview = True
         self._set_preview_text()
         self._default_quality_options()
         self._forget_preview_gif_info()
@@ -942,6 +1166,7 @@ class App(ctk.CTk):
     def _apply_preview(self, token, url, info, pil):
         if token != self.preview_token:
             return                     # an older lookup, ignore
+        self._loading_preview = False
         self.preview_info, self.preview_thumb = info, pil
         if "error" in info:
             self._show_preview_image(None, "No preview")
@@ -1069,41 +1294,44 @@ class App(ctk.CTk):
         self.gif_from_var.set("")
         self.gif_to_var.set("")
         self.tabs.set("Queue")
+        self.tabs.flash("Queue")
         self._ensure_runner()
         self._update_summary()
 
     def _build_card(self, item):
         outer, card = hard_box(self.queue_frame, bg=SURFACE, fg=CARD, shadow=5)
-        card.grid_columnconfigure(1, weight=1)
+        card.grid_columnconfigure(2, weight=1)
+        card.grid_rowconfigure(4, weight=1)                                         # spacer row soaks up extra height
+        accent = ctk.CTkFrame(card, fg_color=LILAC, corner_radius=0, width=14)      # colour = state
+        accent.grid(row=0, column=0, rowspan=5, sticky="ns", padx=(3, 0), pady=3)
         thumb = self._ctk_image(item.thumb, THUMB_SIZE) if item.thumb else placeholder_ctk(THUMB_SIZE)
         frame = ctk.CTkFrame(card, fg_color=INK, corner_radius=0)
-        frame.grid(row=0, column=0, rowspan=4, padx=14, pady=14, sticky="n")
+        frame.grid(row=0, column=1, rowspan=5, padx=14, pady=14, sticky="n")
         img = ctk.CTkLabel(frame, text="", image=thumb, width=THUMB_SIZE[0], height=THUMB_SIZE[1], corner_radius=0)
         img.grid(padx=3, pady=3)
-        title = ctk.CTkLabel(card, text=shorten(item.title, 90), anchor="w", justify="left", wraplength=300,
+        title = ctk.CTkLabel(card, text=shorten(item.title, 90), anchor="w", justify="left", wraplength=330,
                              font=font(14, "bold"), text_color=INK, fg_color=CARD)
-        title.grid(row=0, column=1, sticky="ew", pady=(14, 0))
-        chip = ctk.CTkFrame(card, fg_color=SURFACE, corner_radius=0, border_width=2, border_color=INK)
-        chip.grid(row=1, column=1, sticky="w", pady=(8, 0))
-        chip_label = ctk.CTkLabel(chip, text="QUEUED", width=108, height=22, corner_radius=0,
-                                  font=font(10, "bold", "mono"), text_color=INK, fg_color=SURFACE)
+        title.grid(row=0, column=2, sticky="ew", pady=(14, 0))
+        chip = ctk.CTkFrame(card, fg_color=LILAC, corner_radius=0, border_width=2, border_color=INK)
+        chip.grid(row=1, column=2, sticky="w", pady=(8, 0))
+        chip_label = ctk.CTkLabel(chip, text="QUEUED", width=116, height=22, corner_radius=0,
+                                  font=font(10, "bold", "mono"), text_color=BLACK, fg_color=LILAC)
         chip_label.grid(padx=2, pady=2)
-        status = ctk.CTkLabel(card, text="", anchor="w", justify="left", wraplength=300,
+        status = ctk.CTkLabel(card, text="", anchor="w", justify="left", wraplength=330,
                               font=font(11, "normal", "mono"), text_color=INK, fg_color=CARD)
-        status.grid(row=2, column=1, sticky="ew", pady=(6, 0))
-        bar = ctk.CTkProgressBar(card, height=14, corner_radius=0, border_width=3, border_color=INK,
-                                 fg_color=SURFACE, progress_color=BLUE)
-        bar.set(0)
-        bar.grid(row=3, column=1, sticky="ew", pady=(10, 14))
+        status.grid(row=2, column=2, sticky="ew", pady=(6, 0))
+        bar = StripedBar(card, height=20)
+        bar.grid(row=3, column=2, sticky="ew", pady=(10, 14))
         btns = ctk.CTkFrame(card, fg_color=CARD, corner_radius=0)
-        btns.grid(row=0, column=2, rowspan=4, padx=14, pady=14, sticky="n")
+        btns.grid(row=0, column=3, rowspan=5, padx=14, pady=14, sticky="n")
         a = button(btns, "CANCEL", lambda i=item: self._action_a(i), "ghost", width=124)
         b = button(btns, "REMOVE", lambda i=item: self._remove(i), "ghost", width=124)
         c = button(btns, "COPY ERROR", lambda i=item: self._copy_error(i), "ghost", width=124)
         a.grid(row=0, column=0, pady=(0, 8))
         item.w = dict(card=outer, img=img, thumb=thumb, title=title, status=status, chip=chip,
-                      chip_label=chip_label, bar=bar, a=a, b=b, c=c)
+                      chip_label=chip_label, bar=bar, a=a, b=b, c=c, accent=accent)
         outer.grid(row=len(self.items), column=0, sticky="ew", padx=6, pady=(4, 10))
+        slide_in(outer, start=56, ms=230, end_pad=6, pad_right=6)               # the new card slides in
         self._refresh_item(item)
 
     def _refresh_item(self, item):
@@ -1112,12 +1340,13 @@ class App(ctk.CTk):
             return
         st = item.status
         w["title"].configure(text=shorten(item.title, 90))
-        fill, ink = CHIP.get(st, (SURFACE, INK))
+        fill, ink, bar_fill, bar_stripe = CHIP.get(st, CHIP["Queued"])
         w["chip"].configure(fg_color=fill)
         w["chip_label"].configure(text=st.upper(), fg_color=fill, text_color=ink)
+        w["accent"].configure(fg_color=fill)
         w["status"].configure(text=item.text)
-        w["bar"].set(max(0.0, min(1.0, item.pct / 100)))
-        w["bar"].configure(progress_color=GREEN if st == "Done" else RED if st == "Failed" else BLUE)
+        w["bar"].set(item.pct / 100)
+        w["bar"].set_look(bar_fill, bar_stripe, st == "Downloading")
         if st in ("Queued", "Downloading"):
             w["a"].configure(text="CANCEL")
             style_button(w["a"], "ghost")
@@ -1125,7 +1354,7 @@ class App(ctk.CTk):
             w["c"].grid_remove()
         elif st == "Done":
             w["a"].configure(text="SHOW FILE")
-            style_button(w["a"], "primary")
+            style_button(w["a"], "mint")
             w["b"].grid(row=1, column=0, pady=(0, 8))
             w["c"].grid_remove()
         else:
@@ -1335,18 +1564,20 @@ class App(ctk.CTk):
             exists = Path(e.get("file", "")).exists()
             outer, row = hard_box(self.hist_frame, bg=SURFACE, fg=CARD, shadow=5)
             outer.grid(row=r, column=0, sticky="ew", padx=6, pady=(4, 10))
-            row.grid_columnconfigure(0, weight=1)
-            ctk.CTkLabel(row, text=shorten(e.get("title", ""), 90), anchor="w", justify="left", wraplength=390,
+            row.grid_columnconfigure(1, weight=1)
+            ctk.CTkFrame(row, fg_color=MINT if exists else CORAL, corner_radius=0, width=14).grid(
+                row=0, column=0, rowspan=2, sticky="ns", padx=(3, 0), pady=3)
+            ctk.CTkLabel(row, text=shorten(e.get("title", ""), 90), anchor="w", justify="left", wraplength=380,
                          font=font(14, "bold"), text_color=INK, fg_color=CARD).grid(
-                row=0, column=0, sticky="ew", padx=16, pady=(14, 0))
+                row=0, column=1, sticky="ew", padx=16, pady=(14, 0))
             meta = "  /  ".join(x for x in (e.get("date", ""), e.get("platform", ""), e.get("quality", "")) if x)
             if not exists:
                 meta += "   [FILE MOVED OR DELETED]"
             ctk.CTkLabel(row, text=meta.upper(), anchor="w", font=font(10, "normal", "mono"), text_color=MUTED,
-                         fg_color=CARD).grid(row=1, column=0, sticky="ew", padx=16, pady=(4, 14))
+                         fg_color=CARD).grid(row=1, column=1, sticky="ew", padx=16, pady=(4, 14))
             show = button(row, "SHOW FILE", (lambda p=e.get("file", ""): reveal_file(p)),
-                          "primary" if exists else "ghost", width=124, state="normal" if exists else "disabled")
-            show.grid(row=0, column=1, rowspan=2, padx=16)
+                          "mint" if exists else "ghost", width=124, state="normal" if exists else "disabled")
+            show.grid(row=0, column=2, rowspan=2, padx=16)
 
     def clear_history(self):
         if core.load_history() and messagebox.askyesno(
@@ -1370,7 +1601,10 @@ class App(ctk.CTk):
         self.banner_bar.grid_remove()
         self.banner_now.configure(state="normal")
         self.banner_later.configure(state="normal")
+        was_hidden = not self.banner.winfo_ismapped()
         self.banner.grid()
+        if was_hidden:
+            slide_in(self.banner, start=90, ms=260, end_pad=M, pad_right=M)
 
     def hide_banner(self):
         if not self.update_busy:
@@ -1392,7 +1626,7 @@ class App(ctk.CTk):
         self.banner_later.configure(state="disabled")
         self.banner_sub.configure(text="Downloading the update...", text_color=BLACK)
         self.banner_bar.set(0)
-        self.banner_bar.grid(row=2, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 12))
+        self.banner_bar.grid(row=2, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 14))
 
         def work():
             try:
