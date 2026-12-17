@@ -33,7 +33,7 @@ try:  # written by the build (GitHub Actions) with the real version number and r
 except ImportError:
     APP_VERSION, UPDATE_REPO = "dev", ""
 
-PLATFORMS = ["Auto-detect", "YouTube", "Twitter / X", "Other website"]
+PLATFORMS = ["Auto-detect", "YouTube", "Twitter / X", "Instagram", "Facebook", "Other website"]
 QUALITIES = ["Best available", "2160p", "1440p", "1080p", "720p", "480p", "360p", "Audio only (MP3)"]
 COOKIES_FILE_LABEL = "cookies.txt file..."
 BROWSERS = ["None", "firefox", "edge", "chrome", "brave", COOKIES_FILE_LABEL]
@@ -235,6 +235,10 @@ def detect_platform(url: str) -> str:
         return "YouTube"
     if any(d in host for d in ("twitter.com", "x.com", "t.co")):
         return "Twitter / X"
+    if any(d in host for d in ("instagram.com", "instagr.am", "cdninstagram.com")):
+        return "Instagram"
+    if any(d in host for d in ("facebook.com", "fb.watch", "fb.com", "fb.me")):
+        return "Facebook"
     return "Other website"
 
 
@@ -295,7 +299,10 @@ def error_kind(raw: str) -> str:
 _APP_ONLY_OPTS = ("mode", "gif_width", "gif_fps", "gif_start", "gif_end", "gif_original", "mp4")
 
 # Errors where trying a different way to download can help. The rest (login, private, removed...) can't be fixed by retrying.
-RETRYABLE_KINDS = {"403", "format", "ffmpeg", "other"}
+RETRYABLE_KINDS = {"403", "format", "ffmpeg", "other", "network"}
+# Problems that are often temporary (a hiccup, or the site saying "slow down"): after trying every way once,
+# the app waits a few seconds and runs the whole list once more before it shows Failed.
+TRANSIENT_KINDS = {"network", "ratelimit", "other", "403"}
 
 _MESSAGES = {
     "cookies": ("Couldn't read your browser login. Close the browser and try again, or try Firefox. "
@@ -396,6 +403,12 @@ def fetch_info(url: str, browser: str = "") -> dict:
     entries = data.get("entries") or []
     is_playlist = data.get("_type") == "playlist"
     try:
+        if not is_playlist:
+            _normalize_formats(data)
+            fill_missing_sizes(data)
+    except Exception:
+        pass                                    # sizes are a nicety: never let them break the preview
+    try:
         plans = [] if is_playlist else plan_qualities(data)                         # MP4 choice
         plans_best = [] if is_playlist else plan_qualities(data, compat=False)      # MKV choice (highest quality)
     except Exception:
@@ -495,6 +508,76 @@ def _bucket(f):
             if abs(h - b) <= b * 0.08:
                 return b
     return int(q)
+
+
+def _normalize_formats(data: dict) -> None:
+    """Some sites (Facebook, Instagram) leave out a stream's height; recover it from 'resolution' or the note."""
+    for f in data.get("formats") or []:
+        if not isinstance(f, dict) or _num(f.get("height")) > 0 or _vc(f) == "none":
+            continue
+        m = re.search(r"(\d{2,5})\s*[xX]\s*(\d{2,5})", str(f.get("resolution") or ""))
+        if m:
+            f["width"], f["height"] = int(m.group(1)), int(m.group(2))
+            continue
+        m = re.search(r"(\d{3,4})\s*p\b", str(f.get("format_note") or f.get("format") or ""), re.I)
+        if m:
+            f["height"] = int(m.group(1))
+
+
+_SIZE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+
+def _probe_size(f, timeout=6) -> int:
+    """Ask the file's own server how big it is (HEAD, or a 1-byte ranged GET). 0 when it will not say."""
+    url = f.get("url")
+    if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+        return 0
+    if any(x in url.lower() for x in (".m3u8", ".mpd")) or str(f.get("protocol", "")).startswith(("m3u8", "http_dash")):
+        return 0
+    headers = {"User-Agent": _SIZE_UA}
+    headers.update({str(k): str(v) for k, v in (f.get("http_headers") or {}).items()})
+    for method, extra in (("HEAD", {}), ("GET", {"Range": "bytes=0-0"})):
+        try:
+            req = urllib.request.Request(url, method=method, headers={**headers, **extra})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                total = r.headers.get("Content-Range", "")
+                if "/" in total and total.rsplit("/", 1)[1].isdigit():
+                    return int(total.rsplit("/", 1)[1])
+                n = r.headers.get("Content-Length", "")
+                if n.isdigit() and int(n) > 1:
+                    return int(n)
+        except Exception:
+            continue
+    return 0
+
+
+def fill_missing_sizes(data: dict, limit: int = 10, wait: float = 9.0) -> None:
+    """
+    Instagram (and some Facebook) streams come with no size and no bitrate, so nothing could be calculated.
+    For those, ask the server for the real size, a few at once, and never for long.
+    """
+    from concurrent.futures import ThreadPoolExecutor, wait as _wait
+    todo = [f for f in (data.get("formats") or [])
+            if isinstance(f, dict) and (_has_video(f) or _is_audio_only(f))
+            and not _num(f.get("filesize")) and not _num(f.get("filesize_approx"))
+            and not (_num(f.get("tbr")) or _num(f.get("vbr")) or _num(f.get("abr")))]
+    todo.sort(key=lambda f: _num(f.get("height")), reverse=True)
+    todo = todo[:limit]
+    if not todo:
+        return
+    pool = ThreadPoolExecutor(max_workers=6)
+    try:
+        jobs = {pool.submit(_probe_size, f): f for f in todo}
+        done, _ = _wait(jobs, timeout=wait)
+        for job in done:
+            try:
+                n = job.result()
+            except Exception:
+                n = 0
+            if n > 0:
+                jobs[job]["filesize"] = n
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _size_of(f, duration):
@@ -654,7 +737,8 @@ def build_args(url, folder, name="", quality="Best available", playlist=False,
         args += ["--impersonate", "chrome"]
 
     # output name (X/Twitter titles are the whole tweet text: keep them short and add the tweet id)
-    default_name = "%(title).90s [%(id)s]" if detect_platform(url) == "Twitter / X" else "%(title)s"
+    default_name = ("%(title).90s [%(id)s]" if detect_platform(url) in ("Twitter / X", "Instagram", "Facebook")
+                    else "%(title)s")
     if playlist:
         args += ["--yes-playlist", "-o",
                  "%(playlist_title|Videos)s/%(playlist_index&{} - |)s%(title)s.%(ext)s"]
@@ -1332,6 +1416,23 @@ class Job:
         return steps
 
     def _download_with_retries(self, base, url, opts, on_progress=None, on_status=None) -> Result:
+        res = self._try_every_way(base, url, opts, on_progress, on_status)
+        if res.ok or res.cancelled or self.cancelled or res.kind not in TRANSIENT_KINDS:
+            return res
+        pause = 8.0 if res.kind == "ratelimit" else 3.0
+        if on_status:
+            on_status("The site didn't answer. Trying again in a few seconds...")
+        end = time.time() + pause
+        while time.time() < end and not self.cancelled:
+            time.sleep(0.2)
+        if self.cancelled:
+            return res
+        again = self._try_every_way(base, url, opts, on_progress, on_status)
+        again.attempts = (again.attempts or 0) + (res.attempts or 0)
+        again.log = (res.log + ["--- waited, then tried everything again ---"] + again.log)[-80:]
+        return again
+
+    def _try_every_way(self, base, url, opts, on_progress=None, on_status=None) -> Result:
         if self.cancelled:
             res = Result()
             res.cancelled = True

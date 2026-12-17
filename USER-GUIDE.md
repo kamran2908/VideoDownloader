@@ -27,6 +27,12 @@ You can keep adding more links. Videos download **one at a time, in order**, and
   If a .mkv doesn't play, open it with the free **VLC** player. Very high resolutions (1440p and 4K) are always .mkv.
 - Sizes are estimates (marked with ~). The real file can differ a little.
 
+## Instagram and Facebook
+Paste the link of a reel, post or video as usual. The app shows the picture and the **file size of every quality**, and **Best available** is the highest one the post offers.
+- If the site says it wants you signed in (this is common on Instagram, and for some Facebook videos), sign in to the site in **Firefox**, then pick **Firefox** under **Browser login** and press **Retry**.
+- If the site answers slowly or says "too many requests", the app waits a few seconds and tries again by itself before showing **Failed**.
+- Private accounts and private groups can't be downloaded.
+
 ## GIFs
 Next to **Quality** there is a **Save as** switch: **Video** or **GIF**.
 
