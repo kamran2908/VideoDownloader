@@ -411,6 +411,8 @@ def fetch_info(url: str, browser: str = "") -> dict:
     try:
         plans = [] if is_playlist else plan_qualities(data)                         # MP4 choice
         plans_best = [] if is_playlist else plan_qualities(data, compat=False)      # MKV choice (highest quality)
+        if any(p.get("size") is None and p.get("fmt") for p in plans):
+            write_size_report(data, plans)
     except Exception:
         plans, plans_best = [], []
     heights = [(_num(f.get("height")), _num(f.get("width"))) for f in (data.get("formats") or [])
@@ -534,21 +536,80 @@ def _probe_size(f, timeout=6) -> int:
         return 0
     if any(x in url.lower() for x in (".m3u8", ".mpd")) or str(f.get("protocol", "")).startswith(("m3u8", "http_dash")):
         return 0
-    headers = {"User-Agent": _SIZE_UA}
-    headers.update({str(k): str(v) for k, v in (f.get("http_headers") or {}).items()})
+    headers = _site_headers(url, f)
+    notes = []
     for method, extra in (("HEAD", {}), ("GET", {"Range": "bytes=0-0"})):
         try:
             req = urllib.request.Request(url, method=method, headers={**headers, **extra})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 total = r.headers.get("Content-Range", "")
                 if "/" in total and total.rsplit("/", 1)[1].isdigit():
+                    f["_size_note"] = f"{method} ok (range)"
                     return int(total.rsplit("/", 1)[1])
                 n = r.headers.get("Content-Length", "")
                 if n.isdigit() and int(n) > 1:
+                    f["_size_note"] = f"{method} ok"
                     return int(n)
-        except Exception:
-            continue
+                notes.append(f"{method} {r.status}, no length")
+        except urllib.error.HTTPError as e:
+            notes.append(f"{method} HTTP {e.code}")
+        except Exception as e:
+            notes.append(f"{method} {type(e).__name__}")
+    f["_size_note"] = "; ".join(notes)
     return 0
+
+
+def _site_headers(url, f=None) -> dict:
+    """Headers the video servers of Instagram / Facebook expect (plus whatever yt-dlp said this stream needs)."""
+    h = {"User-Agent": _SIZE_UA}
+    host = re.sub(r"^https?://([^/]+).*$", r"\1", url.lower())
+    if any(x in host for x in ("instagram", "cdninstagram", "fbcdn")):
+        h["Referer"] = "https://www.instagram.com/"
+    elif "facebook" in host or "fb." in host:
+        h["Referer"] = "https://www.facebook.com/"
+    h.update({str(k): str(v) for k, v in ((f or {}).get("http_headers") or {}).items()})
+    return h
+
+
+def _probe_url_duration(f, timeout=15):
+    """Length in seconds of a stream, read straight from its URL with ffmpeg (None if it cannot be read)."""
+    url, ff = f.get("url"), ffmpeg_exe()
+    if not ff or not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
+        return None
+    h = _site_headers(url, f)
+    ua = h.pop("User-Agent", _SIZE_UA)
+    hdr = "".join(f"{k}: {v}\r\n" for k, v in h.items())
+    cmd = [str(ff), "-hide_banner", "-user_agent", ua] + (["-headers", hdr] if hdr else []) + ["-i", url]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW,
+                           stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr or "")
+    if not m:
+        return None
+    d = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return d if d > 0 else None
+
+
+def write_size_report(data: dict, plans: list) -> None:
+    """When some sizes are still unknown, leave a plain-text report of what the site returned (for troubleshooting)."""
+    try:
+        lines = [f"link: {data.get('webpage_url') or data.get('original_url') or ''}",
+                 f"extractor: {data.get('extractor_key') or data.get('extractor') or ''}",
+                 f"duration reported by the site: {data.get('duration')}",
+                 "streams (id | protocol | ext | size | height | bitrate | filesize | answer from the server | host):"]
+        for f in data.get("formats") or []:
+            if not isinstance(f, dict):
+                continue
+            host = re.sub(r"^https?://([^/]+).*$", r"\1", str(f.get("url") or ""))[:50]
+            lines.append(" | ".join(str(x) for x in (
+                f.get("format_id"), f.get("protocol"), f.get("ext"), f"{f.get('width')}x{f.get('height')}", f.get("height"),
+                f.get("tbr"), f.get("filesize") or f.get("filesize_approx"), f.get("_size_note", "-"), host)))
+        lines.append("sizes shown: " + ", ".join(f"{p.get('label')}={p.get('size')}" for p in plans))
+        (data_dir() / "size-report.txt").write_text("\n".join(lines), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def fill_missing_sizes(data: dict, limit: int = 10, wait: float = 9.0) -> None:
@@ -557,10 +618,9 @@ def fill_missing_sizes(data: dict, limit: int = 10, wait: float = 9.0) -> None:
     For those, ask the server for the real size, a few at once, and never for long.
     """
     from concurrent.futures import ThreadPoolExecutor, wait as _wait
+    duration = _num(data.get("duration"))
     todo = [f for f in (data.get("formats") or [])
-            if isinstance(f, dict) and (_has_video(f) or _is_audio_only(f))
-            and not _num(f.get("filesize")) and not _num(f.get("filesize_approx"))
-            and not (_num(f.get("tbr")) or _num(f.get("vbr")) or _num(f.get("abr")))]
+            if isinstance(f, dict) and (_has_video(f) or _is_audio_only(f)) and _size_of(f, duration)[0] is None]
     todo.sort(key=lambda f: _num(f.get("height")), reverse=True)
     todo = todo[:limit]
     if not todo:
@@ -578,6 +638,16 @@ def fill_missing_sizes(data: dict, limit: int = 10, wait: float = 9.0) -> None:
                 jobs[job]["filesize"] = n
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    # Still no size, and the site gave no video length either (so bitrate x length is impossible):
+    # read the length from the stream itself, then the bitrate-based estimate works.
+    if not _num(data.get("duration")):
+        # (also gives the preview its length, and lets the MP3 size be worked out)
+        cands = todo or [f for f in (data.get("formats") or []) if isinstance(f, dict) and _has_video(f)][:2]
+        for f in cands[:2]:
+            d = _probe_url_duration(f, timeout=10)
+            if d:
+                data["duration"] = d
+                break
 
 
 def _size_of(f, duration):
