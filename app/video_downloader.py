@@ -465,6 +465,7 @@ class App(ctk.CTk):
         self.msgs = queue.Queue()
         self.lock = threading.Lock()
         self.items = []
+        self._card_row = 0                 # rows are never reused, so a new card can never hide behind an old one
         self.runner_active = False
         self.engine_ready = threading.Event()
         self.closing = False
@@ -678,6 +679,10 @@ class App(ctk.CTk):
         self.filetype_hint = ctk.CTkLabel(self.video_opts, text="", anchor="w", justify="left", wraplength=380,
                                           font=font(12), text_color=MUTED, fg_color=SURFACE)
         self.filetype_hint.grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.type_detail = ctk.CTkLabel(self.video_opts, text="", anchor="w", justify="left", wraplength=380,
+                                        font=font(12, "bold"), text_color=INK, fg_color=SURFACE)
+        self.type_detail.grid(row=4, column=0, sticky="w", pady=(6, 0))
+        self.quality_var.trace_add("write", self._update_type_detail)
         self._update_filetype_hint()
 
         self.gif_opts = ctk.CTkFrame(form, fg_color=SURFACE, corner_radius=0)
@@ -1008,6 +1013,7 @@ class App(ctk.CTk):
 
     def _update_filetype_hint(self):
         self.filetype_hint.configure(text=self.FILETYPE_HINTS.get(self.filetype_var.get(), ""))
+        self._update_type_detail()
 
     def _plans_for_type(self, info):
         """The quality list (with sizes) that matches the chosen file type."""
@@ -1107,7 +1113,8 @@ class App(ctk.CTk):
         """Rebuild the quality dropdown. options: [{key, label, fmt, size}]."""
         mapping = {}
         for o in options:
-            text = o["label"] + (("   ·   " + core.format_size(o.get("size"))) if show_sizes else "")
+            tag = self._type_tag(o) if show_sizes else ""
+            text = o["label"] + (("   ·   " + tag) if tag else "") + (("   ·   " + core.format_size(o.get("size"))) if show_sizes else "")
             mapping[text] = o
         self.quality_options = mapping
         labels = list(mapping)
@@ -1115,6 +1122,36 @@ class App(ctk.CTk):
         self.quality_var.set(pick)
         if self.quality_menu is not None:
             self.quality_menu.configure(values=labels)
+
+    def _type_tag(self, o) -> str:
+        """The file type this quality will give, e.g. MP4, MKV, or 'MKV → MP4' when it will be converted."""
+        if o.get("key") == "Audio only (MP3)":
+            return "MP3"
+        native = o.get("native")
+        if not native:
+            return ""
+        ft = self.filetype_var.get()
+        if ft == "MP4" and native == "MKV" and o.get("convertible"):
+            return "MKV → MP4"
+        if ft == "MKV" and o.get("merged"):
+            return "MKV"                          # two streams are joined: the MKV choice joins them into .mkv
+        return native
+
+    def _update_type_detail(self, *_):
+        """One plain sentence about what will happen to the file for the selected quality."""
+        o = self.current_quality()
+        native, ft = o.get("native"), self.filetype_var.get()
+        if not native or o.get("key") == "Audio only (MP3)" or self.mode_var.get() == "GIF":
+            text = ""
+        else:
+            tag, codec = self._type_tag(o), o.get("codec", "")
+            if tag == "MKV → MP4":
+                text = f"This video is MKV ({codec}). It will be converted to MP4 after downloading."
+            elif ft == "MP4" and native == "MKV":
+                text = f"This video is MKV ({codec}) and too big to convert, so it stays MKV."
+            else:
+                text = f"This will be saved as {tag} ({codec})."
+        self.type_detail.configure(text=text)
 
     def current_quality(self):
         return self.quality_options.get(self.quality_var.get()) or \
@@ -1360,6 +1397,14 @@ class App(ctk.CTk):
         self._ensure_runner()
         self._update_summary()
 
+    def _scroll_queue_to_end(self):
+        try:
+            canvas = self.queue_frame._parent_canvas
+            canvas.update_idletasks()
+            canvas.yview_moveto(1.0)
+        except Exception:
+            pass
+
     def _build_card(self, item):
         outer, card = hard_box(self.queue_frame, bg=SURFACE, fg=CARD, shadow=4, width=1, height=1)
         card.grid_columnconfigure(2, weight=1)
@@ -1395,8 +1440,10 @@ class App(ctk.CTk):
         autowrap(card, [(title, 330), (status, 450)])       # room taken by accent + thumbnail + buttons (+ chip)
         item.w = dict(card=outer, img=img, thumb=thumb, title=title, status=status, chip=chip,
                       chip_label=chip_label, bar=bar, a=a, b=b, c=c, accent=accent)
-        outer.grid(row=len(self.items), column=0, sticky="ew", padx=6, pady=(2, 5))
+        self._card_row += 1
+        outer.grid(row=self._card_row, column=0, sticky="ew", padx=6, pady=(2, 5))
         slide_in(outer, start=56, ms=230, end_pad=6, pad_right=6)               # the new card slides in
+        self.after(320, self._scroll_queue_to_end)                               # long lists: show the new card
         self._refresh_item(item)
 
     def _refresh_item(self, item):

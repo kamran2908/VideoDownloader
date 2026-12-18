@@ -662,6 +662,26 @@ def _size_of(f, duration):
     return None, True
 
 
+def _is_plain_mp4(f) -> bool:
+    """A normal downloadable .mp4 file (no streaming playlist) whose codecs the site does not state, like X's."""
+    return (f.get("ext") == "mp4" and _vc(f) == "unknown"
+            and not str(f.get("protocol") or "").startswith(("m3u8", "http_dash")))
+
+
+def _describe_streams(video, audio, bucket, duration) -> dict:
+    """What the chosen streams will become: the file type they give, the codecs, and whether MP4 needs a conversion."""
+    fam = _family(video)
+    vname = {"avc": "H.264", "vp9": "VP9", "av1": "AV1", "hevc": "H.265"}.get(fam, "")
+    src = audio if audio else (video if _has_audio(video) else None)
+    ac = _ac(src) if src else ""
+    aname = "AAC" if ac.startswith("mp4a") else "Opus" if "opus" in ac else "Vorbis" if "vorbis" in ac else ""
+    plain = _is_plain_mp4(video)
+    mp4_ok = (fam in ("avc", "hevc", "av1") or plain) and aname in ("AAC", "")
+    codec = " + ".join(x for x in (vname or ("video" if not plain else "H.264"), aname) if x)
+    return {"native": "MP4" if mp4_ok else "MKV", "merged": audio is not None, "codec": codec,
+            "convertible": bucket <= 1080 and (not duration or duration <= MP4_MAX_SECONDS)}
+
+
 def _video_rank(f, bucket, compat=True):
     sdr = f.get("dynamic_range") in (None, "", "SDR")
     smooth = 1 if _num(f.get("fps")) >= 50 else 0
@@ -670,7 +690,7 @@ def _video_rank(f, bucket, compat=True):
         # Up to 1080p, "plays everywhere" beats "smoother": H.264 goes in a normal .mp4 that WhatsApp, phones and
         # TVs all open, while VP9 + Opus can only be saved as .mkv. Many Shorts offer H.264 at 30 fps but VP9 at
         # 60 fps, so without this the 60 fps VP9 copy won and the file came out as .mkv.
-        compatible = 1 if (compat and _family(f) == "avc") else 0
+        compatible = 1 if (compat and (_family(f) == "avc" or _is_plain_mp4(f))) else 0
     else:
         codec = {"vp9": 4, "av1": 3, "hevc": 2, "avc": 1}.get(_family(f), 0)
         compatible = 0
@@ -731,6 +751,11 @@ def plan_qualities(data: dict, compat: bool = True) -> list:
         best = max(groups[bucket], key=lambda f: _video_rank(f, bucket, compat))
         need_audio = _ac(best) == "none"
         aud = _pick_audio(audios, best) if need_audio else None
+        if need_audio and aud is None:        # nothing to pair it with: a silent video is worse than a single file
+            with_sound = [f for f in groups[bucket] if _ac(f) != "none"]
+            if with_sound:
+                best = max(with_sound, key=lambda f: _video_rank(f, bucket, compat))
+                need_audio = False
 
         v_size, v_est = _size_of(best, duration)
         a_size, a_est = _size_of(aud, duration) if aud else (0, False)
@@ -746,15 +771,17 @@ def plan_qualities(data: dict, compat: bool = True) -> list:
             "name": f"{bucket}p" + (str(int(_num(best.get("fps")))) if _num(best.get("fps")) >= 50 else ""),
             "fmt": ids if usable else None,
             "size": size,
+            **_describe_streams(best, aud, bucket, duration),
         })
 
     out = []
     top = plans[0]
+    meta = lambda p: {k: p[k] for k in ("native", "merged", "codec", "convertible")}
     out.append({"key": "Best available", "label": f"Best available ({top['name']})",
-                "fmt": top["fmt"], "size": top["size"]})
+                "fmt": top["fmt"], "size": top["size"], **meta(top)})
     for p in plans[1:]:
         out.append({"key": f"{p['bucket']}p", "label": quality_label(f"{p['bucket']}p") if p["name"] == f"{p['bucket']}p" else p["name"],
-                    "fmt": p["fmt"], "size": p["size"]})
+                    "fmt": p["fmt"], "size": p["size"], **meta(p)})
     if duration > 0:
         out.append({"key": "Audio only (MP3)", "label": "Audio only (MP3)", "fmt": None,
                     "size": int(duration * MP3_KBPS * 1000 / 8)})

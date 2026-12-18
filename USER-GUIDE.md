@@ -25,6 +25,7 @@ You can keep adding more links. Videos download **one at a time, in order**, and
     the app converts it to .mp4 for you after downloading.
   - **MKV** is always saved as .mkv at the best quality. Some apps, like WhatsApp, can't play .mkv properly.
   If a .mkv doesn't play, open it with the free **VLC** player. Very high resolutions (1440p and 4K) are always .mkv.
+- Each quality in the list also shows the **file type** you will get, for example `1080p  ·  MP4  ·  ~7.1 MB`. If it says `MKV → MP4`, the video is an MKV and will be converted to MP4 after downloading (because you chose MP4). A line below the File type switch explains it in words.
 - Sizes are estimates (marked with ~). The real file can differ a little.
 
 ## Instagram and Facebook
